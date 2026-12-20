@@ -13,8 +13,8 @@ for _p in (str(BASE), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from emby_scraper.errors import AccessDeniedError, NetworkError  # noqa: E402
-from emby_scraper.providers.douban import DoubanClient, DoubanProvider  # noqa: E402
+from scrapercraft.errors import AccessDeniedError, NetworkError  # noqa: E402
+from scrapercraft.providers.douban import DoubanClient, DoubanProvider  # noqa: E402
 from test_core import FakeResponse, FakeSession  # noqa: E402
 
 FALLBACK_DATA = {

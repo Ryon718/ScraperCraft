@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MadouEmbyScraper v0.4.0 新功能单元测试（离线，使用假数据源）。"""
+"""ScraperCraft v0.4.0 新功能单元测试（离线，使用假数据源）。"""
 
 from __future__ import annotations
 
@@ -18,22 +18,22 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import engine, organizer, pipeline  # noqa: E402
-from emby_scraper.config import AppConfig, LibrarySettings, NetworkSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft import engine, organizer, pipeline  # noqa: E402
+from scrapercraft.config import AppConfig, LibrarySettings, NetworkSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     NetworkError,
     ParseError,
     ProviderError,
     UnsupportedUrlError,
 )
-from emby_scraper.matching import auto_pick  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
-from emby_scraper.organizer import (  # noqa: E402
+from scrapercraft.matching import auto_pick  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
+from scrapercraft.organizer import (  # noqa: E402
     actor_folder_name,
     movie_folder_name,
     organize_video,
 )
-from emby_scraper.pipeline import (  # noqa: E402
+from scrapercraft.pipeline import (  # noqa: E402
     classify_error,
     prepare_task,
     preview_url,
@@ -45,9 +45,9 @@ from emby_scraper.pipeline import (  # noqa: E402
     scrape_candidate,
     scrape_url,
 )
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.providers.douban import DoubanProvider  # noqa: E402
-from emby_scraper.taskstore import (  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.providers.douban import DoubanProvider  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
     FAIL_AMBIGUOUS,
     FAIL_CONFLICT,
     FAIL_IMAGE,
@@ -269,7 +269,7 @@ class LayoutTests(V04Base):
     def test_move_failure_keeps_source_and_cleans_target(self):
         video = self.mkvideo("MOVE-FAIL.mp4", b"keep-me")
         provider = FakeProvider()
-        with mock.patch("emby_scraper.organizer._move_file", side_effect=OSError("磁盘错误")):
+        with mock.patch("scrapercraft.organizer._move_file", side_effect=OSError("磁盘错误")):
             outcome = organize_video(provider, make_meta(title="移动失败影片"), video, self.out)
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.reason, FAIL_MOVE)
@@ -280,7 +280,7 @@ class LayoutTests(V04Base):
     def test_verify_failure_rolls_back_video(self):
         video = self.mkvideo("VERIFY-FAIL.mp4", b"rollback-data")
         provider = FakeProvider()
-        with mock.patch("emby_scraper.organizer._verify_target", return_value=["目标视频大小不一致"]):
+        with mock.patch("scrapercraft.organizer._verify_target", return_value=["目标视频大小不一致"]):
             outcome = organize_video(provider, make_meta(title="校验失败影片"), video, self.out)
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.reason, FAIL_MOVE)
@@ -330,7 +330,7 @@ class LayoutTests(V04Base):
     def test_nfo_failure_marks_failure(self):
         video = self.mkvideo("NFO-FAIL.mp4", b"v")
         provider = FakeProvider()
-        with mock.patch("emby_scraper.engine.write_nfo", side_effect=OSError("磁盘已满")):
+        with mock.patch("scrapercraft.engine.write_nfo", side_effect=OSError("磁盘已满")):
             outcome = organize_video(provider, make_meta(title="NFO 失败影片"), video, self.out)
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.reason, FAIL_NFO)
@@ -635,7 +635,7 @@ class FailureRegistrationTests(V04Base):
 
     def test_no_code_failure(self):
         provider = FakeProvider()
-        with mock.patch("emby_scraper.pipeline.derive_query", return_value=("", "", "")):
+        with mock.patch("scrapercraft.pipeline.derive_query", return_value=("", "", "")):
             _, task = self._run_single(provider, "无法识别.mkv")
         self.assertEqual(task["status"], STATUS_FAILED)
         self.assertEqual(task["failure_reason"], FAIL_NO_CODE)
@@ -687,7 +687,7 @@ class FailureRegistrationTests(V04Base):
             search_map={"单影片": [sr("1", "单影片")]},
             meta_map={"1": make_meta(title="单影片")},
         )
-        with mock.patch("emby_scraper.engine.write_nfo", side_effect=OSError("写入失败")):
+        with mock.patch("scrapercraft.engine.write_nfo", side_effect=OSError("写入失败")):
             _, task = self._run_single(provider)
         self.assertEqual(task["failure_reason"], FAIL_NFO)
 
@@ -696,7 +696,7 @@ class FailureRegistrationTests(V04Base):
             search_map={"单影片": [sr("1", "单影片")]},
             meta_map={"1": make_meta(title="单影片")},
         )
-        with mock.patch("emby_scraper.organizer._move_file", side_effect=OSError("移动被拒绝")):
+        with mock.patch("scrapercraft.organizer._move_file", side_effect=OSError("移动被拒绝")):
             _, task = self._run_single(provider)
         self.assertEqual(task["status"], STATUS_FAILED)
         self.assertEqual(task["failure_reason"], FAIL_MOVE)

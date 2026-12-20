@@ -32,9 +32,9 @@ for _p in (str(BASE), str(TESTS)):
 
 from PIL import Image  # noqa: E402
 
-from emby_scraper import engine, images, nfo, organizer, report  # noqa: E402
-from emby_scraper.models import Metadata  # noqa: E402
-from emby_scraper.organizer import (  # noqa: E402
+from scrapercraft import engine, images, nfo, organizer, report  # noqa: E402
+from scrapercraft.models import Metadata  # noqa: E402
+from scrapercraft.organizer import (  # noqa: E402
     FAIL_CONFLICT,
     FAIL_MOVE,
     MoveCancelled,
@@ -676,7 +676,7 @@ class P0GlobalGuardTests(V06Base):
             ("organizer.py", "organize_video", "rmtree"),
         }
         dangerous = {"unlink", "rmtree", "remove", "rename", "move", "copy", "copy2", "copytree"}
-        root = BASE / "emby_scraper"
+        root = BASE / "scrapercraft"
         offenders = []
         for path in sorted(root.rglob("*.py")):
             if "__pycache__" in path.parts:

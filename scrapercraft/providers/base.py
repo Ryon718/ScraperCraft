@@ -2,7 +2,7 @@
 """Provider 抽象基类。
 
 新增数据源只需：
-1. 在 emby_scraper/providers/ 下新建一个模块；
+1. 在 scrapercraft/providers/ 下新建一个模块；
 2. 定义一个 BaseProvider 子类并用 @register_provider 注册；
 3. 实现 search / fetch_metadata / download_image 三个方法，
    把原始数据转换成 models.py 中的统一结构；

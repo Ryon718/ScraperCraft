@@ -15,9 +15,9 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import database  # noqa: E402
-from emby_scraper.database import M1, M2, M3, MigrationError  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft import database  # noqa: E402
+from scrapercraft.database import M1, M2, M3, MigrationError  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 from tests.test_v08_migration import build_legacy_db, open_raw  # noqa: E402
 
 V3_TABLES = ("image_assets", "people", "person_aliases", "person_external_ids",

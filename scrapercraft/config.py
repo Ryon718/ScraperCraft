@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-APP_NAME = "MadouEmbyScraper"
-APP_DISPLAY_NAME = "Emby 多源刮削器"
+APP_NAME = "ScraperCraft"
+APP_DISPLAY_NAME = "刮削工坊"
 APP_VERSION = "1.0.0"
 
 DEFAULT_PROVIDER = "douban"

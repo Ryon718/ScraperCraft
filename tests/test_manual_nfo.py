@@ -13,8 +13,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import nfo  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata  # noqa: E402
+from scrapercraft import nfo  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata  # noqa: E402
 
 SAMPLE_FIELDS = {
     "number": "VLOG-12",

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""麻豆趣 Provider（内置模块 emby_scraper/providers/madouqu.py）离线测试。
+"""麻豆趣 Provider（内置模块 scrapercraft/providers/madouqu.py）离线测试。
 
 覆盖：内置注册与来源、中文关键词单次 UTF-8 URL 编码、百分号/特殊字符编码、
 避免重复编码、HTTP 520 明确报错且不继续回退请求、正常搜索 HTML 解析、
@@ -21,21 +21,21 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import engine, images  # noqa: E402
-from emby_scraper.errors import NetworkError, ParseError, ProviderError  # noqa: E402
-from emby_scraper.nfo import build_nfo  # noqa: E402
-from emby_scraper.organizer import organize_video  # noqa: E402
-from emby_scraper.providers import (  # noqa: E402
+from scrapercraft import engine, images  # noqa: E402
+from scrapercraft.errors import NetworkError, ParseError, ProviderError  # noqa: E402
+from scrapercraft.nfo import build_nfo  # noqa: E402
+from scrapercraft.organizer import organize_video  # noqa: E402
+from scrapercraft.providers import (  # noqa: E402
     available_providers,
     load_plugins,
     provider_source,
 )
-from emby_scraper.providers.base import (  # noqa: E402
+from scrapercraft.providers.base import (  # noqa: E402
     provider_image_role_aliases,
     provider_image_role_rules,
     provider_optional_image_roles,
 )
-from emby_scraper.providers.madouqu import MadouQuProvider  # noqa: E402
+from scrapercraft.providers.madouqu import MadouQuProvider  # noqa: E402
 from PIL import Image  # noqa: E402
 
 TARGET_URL = "https://madouqu.com/video/tx6085/"
@@ -112,7 +112,7 @@ class MadouQuProviderTests(unittest.TestCase):
     def test_external_madouqu_plugin_cannot_duplicate_or_override_builtin(self):
         plugin_src = (
             "# -*- coding: utf-8 -*-\n"
-            "from emby_scraper.providers import BaseProvider, register_provider\n"
+            "from scrapercraft.providers import BaseProvider, register_provider\n"
             "@register_provider\n"
             "class FakeMadouQu(BaseProvider):\n"
             "    key = 'madouqu'\n"
@@ -578,7 +578,7 @@ class MadouQuProviderTests(unittest.TestCase):
             self.provider.download_image(EXPECTED_COVER)
 
     def test_direct_detail_url_can_be_resolved_and_previewed(self):
-        from emby_scraper import pipeline
+        from scrapercraft import pipeline
 
         fake = self._fake_fixture_page()
         subject_id, meta = pipeline.preview_url(self.provider, TARGET_URL)

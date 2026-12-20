@@ -13,16 +13,16 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import NetworkSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft.config import NetworkSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     NetworkError,
     NotFoundError,
     ParseError,
     ProviderError,
     UnsafeUrlError,
 )
-from emby_scraper.providers import available_providers, get_provider_class, provider_source  # noqa: E402
-from emby_scraper.providers.bangumi import (  # noqa: E402
+from scrapercraft.providers import available_providers, get_provider_class, provider_source  # noqa: E402
+from scrapercraft.providers.bangumi import (  # noqa: E402
     BangumiProvider,
     normalize_detail,
     normalize_search_item,

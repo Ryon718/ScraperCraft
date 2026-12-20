@@ -15,10 +15,10 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import pipeline  # noqa: E402
-from emby_scraper.config import EmbySettings  # noqa: E402
-from emby_scraper.integrations import emby as emby_mod  # noqa: E402
-from emby_scraper.integrations.emby import EmbyClient, refresh_after_success  # noqa: E402
+from scrapercraft import pipeline  # noqa: E402
+from scrapercraft.config import EmbySettings  # noqa: E402
+from scrapercraft.integrations import emby as emby_mod  # noqa: E402
+from scrapercraft.integrations.emby import EmbyClient, refresh_after_success  # noqa: E402
 
 
 class FakeHttp:
@@ -130,10 +130,10 @@ class EmbyClientTests(unittest.TestCase):
         self.assertIn("初始化失败", res3["detail"])
 
     def test_no_database_access_in_emby_integration(self):
-        src = (BASE / "emby_scraper" / "integrations" / "emby.py").read_text(encoding="utf-8")
+        src = (BASE / "scrapercraft" / "integrations" / "emby.py").read_text(encoding="utf-8")
         for forbidden in ("sqlite3", "TaskStore", "tasks.db", ".database", "execute("):
             self.assertNotIn(forbidden, src, "Emby 集成不得访问任何数据库：%s" % forbidden)
-        init_src = (BASE / "emby_scraper" / "integrations" / "__init__.py").read_text(encoding="utf-8")
+        init_src = (BASE / "scrapercraft" / "integrations" / "__init__.py").read_text(encoding="utf-8")
         self.assertNotIn("database", init_src)
 
     def test_pipeline_notify_emby_reads_config_and_isolated(self):
@@ -145,7 +145,7 @@ class EmbyClientTests(unittest.TestCase):
                      "api_key": "SECRET_KEY", "refresh_on_success": True, "timeout": 5}
         }), encoding="utf-8")
         logs = []
-        with mock.patch("emby_scraper.paths.config_path", return_value=cfg_path), \
+        with mock.patch("scrapercraft.paths.config_path", return_value=cfg_path), \
                 mock.patch.object(emby_mod.EmbyClient, "refresh_library",
                                   return_value={"ok": True, "elapsed_ms": 7}):
             pipeline._notify_emby(lambda ev: logs.append(ev.get("message", "")))
@@ -154,13 +154,13 @@ class EmbyClientTests(unittest.TestCase):
             self.assertNotIn("SECRET_KEY", line)
         # 刷新失败仅记录日志，不抛异常
         logs2 = []
-        with mock.patch("emby_scraper.paths.config_path", return_value=cfg_path), \
+        with mock.patch("scrapercraft.paths.config_path", return_value=cfg_path), \
                 mock.patch.object(emby_mod.EmbyClient, "refresh_library",
                                   return_value={"ok": False, "detail": "HTTP 500"}):
             pipeline._notify_emby(lambda ev: logs2.append(ev.get("message", "")))
         self.assertTrue(any("刷新失败" in line for line in logs2))
         # 配置不存在/损坏时静默跳过
-        with mock.patch("emby_scraper.paths.config_path", return_value=root / "missing.json"):
+        with mock.patch("scrapercraft.paths.config_path", return_value=root / "missing.json"):
             self.assertIsNone(pipeline._notify_emby(None))
 
 

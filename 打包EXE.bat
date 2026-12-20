@@ -7,7 +7,7 @@ py -3.13 -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 13) else 1)" 
 if errorlevel 1 goto :missing_py313
 
 py -3.13 -m pip install -r requirements-build.txt
-py -3.13 -m PyInstaller --noconfirm --clean MadouEmbyScraper.spec
+py -3.13 -m PyInstaller --noconfirm --clean ScraperCraft.spec
 if errorlevel 1 (
     echo 打包失败。
     pause
@@ -17,7 +17,7 @@ if not exist dist\providers mkdir dist\providers
 if exist "dist\providers\madouqu.py" del /q "dist\providers\madouqu.py"
 copy /y providers\_数据源模板.py dist\providers\ >nul
 copy /y providers\使用说明.txt dist\providers\ >nul
-echo 打包完成：dist\MadouEmbyScraper.exe（插件模板已复制到 dist\providers）
+echo 打包完成：dist\ScraperCraft.exe（插件模板已复制到 dist\providers）
 pause
 exit /b 0
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 MadouQu Provider（内置数据源）
-MadouEmbyScraper v1.0.0+
+ScraperCraft v1.0.0+
 
 功能：
 - 搜索作品

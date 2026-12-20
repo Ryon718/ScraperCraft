@@ -35,12 +35,12 @@ if str(BASE) not in sys.path:
 
 from PIL import Image  # noqa: E402
 
-from emby_scraper import nfo as nfo_utils  # noqa: E402
-from emby_scraper.config import NetworkSettings  # noqa: E402
-from emby_scraper.operations import OperationJournal, recover_interrupted_operations, undo_batch  # noqa: E402
-from emby_scraper.organizer import organize_video  # noqa: E402
-from emby_scraper.providers import create_provider  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft import nfo as nfo_utils  # noqa: E402
+from scrapercraft.config import NetworkSettings  # noqa: E402
+from scrapercraft.operations import OperationJournal, recover_interrupted_operations, undo_batch  # noqa: E402
+from scrapercraft.organizer import organize_video  # noqa: E402
+from scrapercraft.providers import create_provider  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 REPORT_PATH = Path(__file__).resolve().parent / "last_real_library_run.json"
 

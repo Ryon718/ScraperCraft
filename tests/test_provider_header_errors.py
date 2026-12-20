@@ -19,20 +19,20 @@ for _p in (str(BASE), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from emby_scraper.config import NetworkSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft.config import NetworkSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     AccessDeniedError,
     NetworkError,
     RateLimitError,
 )
-from emby_scraper.providers.bangumi import BangumiProvider  # noqa: E402
-from emby_scraper.providers.douban import (  # noqa: E402
+from scrapercraft.providers.bangumi import BangumiProvider  # noqa: E402
+from scrapercraft.providers.douban import (  # noqa: E402
     DESKTOP_UA,
     MOBILE_UA,
     DoubanClient,
     DoubanProvider,
 )
-from emby_scraper.providers.tmdb import TmdbProvider  # noqa: E402
+from scrapercraft.providers.tmdb import TmdbProvider  # noqa: E402
 from test_core import FakeResponse, FakeSession  # noqa: E402
 
 
@@ -82,7 +82,7 @@ class TmdbHeaderAndErrorTests(unittest.TestCase):
             ua = fresh._http().session.headers.get("User-Agent")
         finally:
             fresh.close()
-        self.assertEqual(ua, "MadouEmbyScraper-TMDB")
+        self.assertEqual(ua, "ScraperCraft-TMDB")
         self.assertNotIn("Mozilla", ua)
 
     def test_tmdb_403_429_520_are_errors_not_empty_results(self):
@@ -130,7 +130,7 @@ class BangumiHeaderAndErrorTests(unittest.TestCase):
             ua = fresh._http().session.headers.get("User-Agent")
         finally:
             fresh.close()
-        self.assertTrue(ua.startswith("MadouEmbyScraper/BangumiProvider"))
+        self.assertTrue(ua.startswith("ScraperCraft/BangumiProvider"))
         self.assertNotIn("Mozilla", ua)
 
     def test_bangumi_403_429_520_are_errors_not_empty_results(self):

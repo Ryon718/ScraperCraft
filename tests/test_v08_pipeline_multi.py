@@ -19,17 +19,17 @@ for _p in (str(BASE), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from emby_scraper import cli, pipeline, workstore  # noqa: E402
-from emby_scraper.config import (  # noqa: E402
+from scrapercraft import cli, pipeline, workstore  # noqa: E402
+from scrapercraft.config import (  # noqa: E402
     AppConfig,
     MultiSourceSettings,
     NetworkSettings,
 )
-from emby_scraper.entities import ExternalId, Work, work_from_metadata  # noqa: E402
-from emby_scraper.matching import make_file_key  # noqa: E402
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.providers.scheduler import ProviderPool  # noqa: E402
-from emby_scraper.taskstore import (  # noqa: E402
+from scrapercraft.entities import ExternalId, Work, work_from_metadata  # noqa: E402
+from scrapercraft.matching import make_file_key  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.providers.scheduler import ProviderPool  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
     STATUS_CONFIRM,
     STATUS_FAILED,
     STATUS_SUCCESS,
@@ -473,7 +473,7 @@ class CliPoolTests(unittest.TestCase):
         self.assertIn("tmdb", pool4.provider_keys)
 
     def test_provider_test_without_key_reports_missing_api_key_safely(self):
-        from emby_scraper.providers.tmdb import TmdbProvider
+        from scrapercraft.providers.tmdb import TmdbProvider
         import os
         saved = {k: os.environ.pop(k, None) for k in ("TMDB_API_KEY", "TMDB_ACCESS_TOKEN")}
         try:

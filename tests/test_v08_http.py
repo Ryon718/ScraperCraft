@@ -15,8 +15,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import NetworkSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft.config import NetworkSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     AccessDeniedError,
     NetworkError,
     NotFoundError,
@@ -27,7 +27,7 @@ from emby_scraper.errors import (  # noqa: E402
     RateLimitError,
     UnsafeUrlError,
 )
-from emby_scraper.http_client import (  # noqa: E402
+from scrapercraft.http_client import (  # noqa: E402
     MAX_JSON_BYTES,
     USER_AGENT,
     HttpClient,
@@ -111,7 +111,7 @@ class SafeUrlTests(unittest.TestCase):
                     safe_url(url)
 
     def test_dns_resolution_to_private_ip_blocked(self):
-        with mock.patch("emby_scraper.http_client.socket.getaddrinfo",
+        with mock.patch("scrapercraft.http_client.socket.getaddrinfo",
                         return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "",
                                        ("10.10.10.10", 443))]):
             with self.assertRaises(UnsafeUrlError) as ctx:
@@ -119,14 +119,14 @@ class SafeUrlTests(unittest.TestCase):
             self.assertIn("10.10.10.10", str(ctx.exception))
 
     def test_dns_resolution_to_public_ip_allowed(self):
-        with mock.patch("emby_scraper.http_client.socket.getaddrinfo",
+        with mock.patch("scrapercraft.http_client.socket.getaddrinfo",
                         return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "",
                                        ("93.184.216.34", 443))]):
             self.assertEqual(safe_url("https://looks-public.example/api"),
                              "https://looks-public.example/api")
 
     def test_dns_failure_defers_to_network_error(self):
-        with mock.patch("emby_scraper.http_client.socket.getaddrinfo",
+        with mock.patch("scrapercraft.http_client.socket.getaddrinfo",
                         side_effect=socket.gaierror("not resolvable")):
             self.assertEqual(safe_url("https://unknown-host.example/api"),
                              "https://unknown-host.example/api")
@@ -360,7 +360,7 @@ class HttpClientTests(unittest.TestCase):
             self.assertEqual(client.session.proxies,
                              {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
             self.assertEqual(client.session.headers.get("User-Agent"), USER_AGENT)
-            self.assertIn("MadouEmbyScraper", client.session.headers.get("User-Agent", ""))
+            self.assertIn("ScraperCraft", client.session.headers.get("User-Agent", ""))
             with client as ctx:
                 self.assertIs(ctx, client)
         finally:

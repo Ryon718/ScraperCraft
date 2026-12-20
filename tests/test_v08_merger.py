@@ -12,10 +12,10 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.entities import UserOverride  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers import merger  # noqa: E402
-from emby_scraper.providers.merger import (  # noqa: E402
+from scrapercraft.entities import UserOverride  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers import merger  # noqa: E402
+from scrapercraft.providers.merger import (  # noqa: E402
     MergedEntry,
     group_candidates,
     merge_metadata,

@@ -30,9 +30,9 @@ from .registry import (
     unregister_provider,
 )
 
-PLUGIN_MODULE_PREFIX = "emby_scraper_plugin_"
+PLUGIN_MODULE_PREFIX = "scrapercraft_plugin_"
 MAX_PLUGIN_FILE_BYTES = 2 * 1024 * 1024  # 单个插件文件大小上限（2MB）
-PLUGIN_README = """MadouEmbyScraper 数据源插件目录
+PLUGIN_README = """ScraperCraft 数据源插件目录
 ================================
 
 1. 把数据源 .py 文件直接放进本目录（参考本目录下的 _数据源模板.py）。
@@ -41,16 +41,17 @@ PLUGIN_README = """MadouEmbyScraper 数据源插件目录
 4. 修改/删除插件文件后同样点击“刷新数据源”即可重新加载。
 
 插件文件要求：
-- 使用绝对导入：
-    from emby_scraper.providers import BaseProvider, register_provider
-    from emby_scraper.models import Metadata, SearchResult, ImageCandidate
+- 使用绝对导入（推荐新包名 scrapercraft）：
+    from scrapercraft.providers import BaseProvider, register_provider
+    from scrapercraft.models import Metadata, SearchResult, ImageCandidate
+- 旧包名兼容：from emby_scraper.providers import ... 等导入仍然有效（内存别名指向同一模块对象与注册表），旧插件无需修改；
 - 用 @register_provider 装饰 BaseProvider 子类，并设置 key / display_name / description；
 - 实现 search / fetch_metadata / download_image（必需）；需要“按网址刮削”时再实现 parse_url 并设置
   supports_direct_url = True；
 - 可选扩展接口（带默认实现，不实现也能运行）：get_detail / get_images / health_check /
   get_capabilities / download_image_info / close；可选声明 plugin_api = 1（v0.8 插件接口版本）；
 - 不要使用相对导入（from .xxx import），不要覆盖内置数据源的 key（例如 douban）；
-- 单文件大小上限 2MB；建议使用 emby_scraper.http_client.HttpClient 做网络请求（内置 SSRF 防护与
+- 单文件大小上限 2MB；建议使用 scrapercraft.http_client.HttpClient 做网络请求（内置 SSRF 防护与
   超时/重试），直接使用 requests 不受该安全基线约束。
 
 安全提示：插件代码与主程序运行在同一进程、拥有同等权限，不是沙箱；只加载你信任的插件文件。

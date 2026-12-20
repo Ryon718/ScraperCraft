@@ -1,13 +1,19 @@
 # 更新日志（CHANGELOG）
 
+## 项目更名：ScraperCraft（刮削工坊）（2026-12-20）
+
+- 项目由 MadouEmbyScraper 更名为 **ScraperCraft（刮削工坊）**，定位“私人影视收藏的元数据刮削与整理工坊”（兼容 Emby / Kodi NFO 与图片约定；主打多源插件化刮削）；EXE 改为 `ScraperCraft.exe`（`ScraperCraft.spec`），GitHub 仓库改为 `Ryon718/ScraperCraft`，插件体系称 Multi-Source Provider（沿用 `providers\` 目录与 `BaseProvider` / `register_provider` API）。
+- Python 核心包由 `emby_scraper` 更名为 `scrapercraft`；新增 `emby_scraper` 兼容层（`scrapercraft/_compat.py` + `emby_scraper/__init__.py` 导入别名）：旧脚本与既有外置插件（如 `from emby_scraper.providers import BaseProvider`）无需修改，别名与 `scrapercraft` 共享同一模块对象和同一 Provider 注册表；新插件模板/示例统一使用 `from scrapercraft...`。
+- 用户数据无需迁移：`config.json`、`configs\`、`data\tasks.db`、`logs\`、`providers\` 仍位于程序目录，路径不变；`.gitignore` 更新为忽略 `dist/ScraperCraft.exe`（整个 `dist\` 已忽略）。
+
 ## v1.0.0 定档（2026-12-20）
 
 - 界面与配置：顶部“配置方案”多配置切换（自定义名称、各自独立的目录与数据源等设置，保存在 `configs\`，删除移入 `configs\deleted\` 备份，`config.json` 保持镜像兼容）；批量页“清空列表”（清空前自动备份任务库）；任务列表封面预览与 NFO 预览。
 - NFO 编辑：新增“编辑 NFO”入口（任务中心、NFO 预览、补刮窗口、批量页）；整理失败/未匹配视频支持“编辑元数据 / NFO…”，按预设字段（番号、国家、年代、演员、标题、原标题、简介、原简介、标签、发行日期、时长、评分、想看人数、导演、系列、制作商、发行商、封面、背景、预告片 + 锁定 NFO）填空生成 Emby NFO；覆写前 `.bak` 备份，保留 `dateadded` 与非手动 `uniqueid`，不移动视频、不改任务状态。
 - 麻豆趣：详情页解析修复（`/video/<slug>/`、WordPress ID 与影片编号区分、标题/演员/发行日期/主图/空 plot 处理）；主图按 Provider 级策略入库，`fanart.jpg` / `thumb.jpg` 与 `poster.jpg` 字节一致（按字节复制、不缩放、不压缩）；Provider 级必填图/别名策略不改全局图片规则；图片下载 Referer 按任务详情页并保证并发安全。
 - 扫描与插件：`.strm` 加入视频扩展名；修复源目录=输出目录或源目录位于输出目录内时被自动排除导致“开始扫描没反应”的问题；插件加载失败回滚注册并脱敏 traceback；`main.py --self-check` 自检打包模块。
-- 测试：全量 545 项单元测试通过，GUI 冒烟 `GUI_SMOKE_V4_OK`。
-- 发布：重新打包 `dist\MadouEmbyScraper.exe`（Python 3.13.5，PyInstaller 6.22.3，console=False）；推送至 GitHub 公开仓库 `https://github.com/Ryon718/MadouEmbyScraper`，并以 `v1.0.0` Release 提供 EXE；`.gitignore` 追加忽略整个 `dist\` 与 `tests/integration/last_real_*.json`；开发过程报告/诊断/校准样本归档到项目外，不随仓库分发。
+- 测试：全量 549 项单元测试（含更名兼容层专项）通过，GUI 冒烟 `GUI_SMOKE_V4_OK`。
+- 发布：重新打包 `dist\ScraperCraft.exe`（Python 3.13.5，PyInstaller 6.22.3，console=False）；推送至 GitHub 公开仓库 `https://github.com/Ryon718/ScraperCraft`，并以 `v1.0.0` Release 提供 EXE；`.gitignore` 追加忽略整个 `dist\` 与 `tests/integration/last_real_*.json`；开发过程报告/诊断/校准样本归档到项目外，不随仓库分发。
 
 ## v1.0.0 后续修订：麻豆趣搜索修复与内置化（2026-12-20）
 

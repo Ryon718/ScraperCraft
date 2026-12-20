@@ -27,12 +27,12 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import DEFAULT_MATCH_WEIGHTS, NetworkSettings  # noqa: E402
-from emby_scraper.matching import score_candidate  # noqa: E402
-from emby_scraper.matching import normalize_title  # noqa: E402
-from emby_scraper.naming import extract_code  # noqa: E402
-from emby_scraper.providers import create_provider  # noqa: E402
-from emby_scraper.providers.merger import normalize_candidate  # noqa: E402
+from scrapercraft.config import DEFAULT_MATCH_WEIGHTS, NetworkSettings  # noqa: E402
+from scrapercraft.matching import score_candidate  # noqa: E402
+from scrapercraft.matching import normalize_title  # noqa: E402
+from scrapercraft.naming import extract_code  # noqa: E402
+from scrapercraft.providers import create_provider  # noqa: E402
+from scrapercraft.providers.merger import normalize_candidate  # noqa: E402
 
 DEFAULT_SAMPLES = BASE / "tests" / "calibration" / "samples.jsonl"
 DEFAULT_REPORT = BASE / "tests" / "calibration" / "report.json"

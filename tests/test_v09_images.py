@@ -16,10 +16,10 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import images  # noqa: E402
-from emby_scraper.image_assets import ImageManager  # noqa: E402
-from emby_scraper.models import ImageCandidate, ImageDownload, Metadata  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft import images  # noqa: E402
+from scrapercraft.image_assets import ImageManager  # noqa: E402
+from scrapercraft.models import ImageCandidate, ImageDownload, Metadata  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 
 def make_jpeg(width=600, height=900, seed=1, color=None) -> bytes:

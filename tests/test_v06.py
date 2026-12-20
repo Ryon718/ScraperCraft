@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MadouEmbyScraper v0.6.0 新功能单元测试（离线）。
+"""ScraperCraft v0.6.0 新功能单元测试（离线）。
 
 覆盖：跨盘分块复制/进度/取消/空间不足/快速校验、目标目录冲突四种处理（fail/suffix/overwrite/skip）
 及覆盖失败回滚、演员别名映射、thumb 优先横图、插件参数 schema、probe 调试命令、配置兼容。
@@ -25,18 +25,18 @@ for _p in (str(BASE), str(TESTS)):
 
 from PIL import Image  # noqa: E402
 
-from emby_scraper import cli, engine, organizer, pipeline  # noqa: E402
-from emby_scraper.config import AppConfig, NetworkSettings  # noqa: E402
-from emby_scraper.organizer import (  # noqa: E402
+from scrapercraft import cli, engine, organizer, pipeline  # noqa: E402
+from scrapercraft.config import AppConfig, NetworkSettings  # noqa: E402
+from scrapercraft.organizer import (  # noqa: E402
     MoveCancelled,
     actor_folder_name,
     inspect_conflict,
     organize_video,
     resolve_actor_alias,
 )
-from emby_scraper.providers import create_provider, provider_choices, register_provider, unregister_provider  # noqa: E402
-from emby_scraper.providers.base import BaseProvider, normalize_options_schema  # noqa: E402
-from emby_scraper.taskstore import (  # noqa: E402
+from scrapercraft.providers import create_provider, provider_choices, register_provider, unregister_provider  # noqa: E402
+from scrapercraft.providers.base import BaseProvider, normalize_options_schema  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
     FAIL_CONFLICT,
     FAIL_MOVE,
     STATUS_SKIPPED,

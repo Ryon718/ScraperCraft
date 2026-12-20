@@ -9,7 +9,7 @@
 新增数据源无需修改任何核心代码：
 - 推荐方式：把数据源 .py 文件放进程序目录下的 providers\\（模板见 providers\\_数据源模板.py），
   重启程序或在界面“数据源管理”页点击“刷新数据源”即可生效；
-- 源码开发方式：在 emby_scraper/providers/ 下新建模块并用 @register_provider 注册。
+- 源码开发方式：在 scrapercraft/providers/ 下新建模块并用 @register_provider 注册。
 核心引擎、NFO、GUI、CLI 均不需要修改。
 """
 

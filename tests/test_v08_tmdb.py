@@ -18,16 +18,16 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.cache import CachedProvider, ResultCache  # noqa: E402
-from emby_scraper.config import MultiSourceSettings, NetworkSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft.cache import CachedProvider, ResultCache  # noqa: E402
+from scrapercraft.config import MultiSourceSettings, NetworkSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     NetworkError,
     NotFoundError,
     ProviderAuthError,
     UnsafeUrlError,
 )
-from emby_scraper.models import Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers import (  # noqa: E402
+from scrapercraft.models import Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers import (  # noqa: E402
     available_providers,
     create_provider,
     get_provider_class,
@@ -35,17 +35,17 @@ from emby_scraper.providers import (  # noqa: E402
     provider_infos,
     provider_source,
 )
-from emby_scraper.providers import loader as plugin_loader  # noqa: E402
-from emby_scraper.providers import registry as provider_registry  # noqa: E402
-from emby_scraper.providers.scheduler import ProviderPool  # noqa: E402
-from emby_scraper.providers.tmdb import (  # noqa: E402
+from scrapercraft.providers import loader as plugin_loader  # noqa: E402
+from scrapercraft.providers import registry as provider_registry  # noqa: E402
+from scrapercraft.providers.scheduler import ProviderPool  # noqa: E402
+from scrapercraft.providers.tmdb import (  # noqa: E402
     TmdbProvider,
     image_url,
     normalize_detail,
     normalize_search_item,
     parse_subject_url,
 )
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 FIX = BASE / "tests" / "fixtures"
 SEARCH_FIXTURE = json.loads((FIX / "tmdb_search_multi.json").read_text(encoding="utf-8"))
@@ -231,7 +231,7 @@ class TmdbKeyAndAuthTests(unittest.TestCase):
 
         secret = "SECRET-VIA-HTTPCLIENT"
         p = TmdbProvider(NetworkSettings(interval=0.3, timeout=5.0), {"api_key": secret})
-        from emby_scraper.http_client import HttpClient
+        from scrapercraft.http_client import HttpClient
         sess = Session()
         p._http_client = HttpClient(NetworkSettings(interval=0.3, timeout=5.0), retries=0,
                                     secrets=[secret], session=sess, sleep=lambda s: None)
@@ -371,7 +371,7 @@ class TmdbDetailTests(unittest.TestCase):
             p.get_detail("")
 
     def test_normalize_detail_requires_title(self):
-        from emby_scraper.errors import ParseError
+        from scrapercraft.errors import ParseError
         with self.assertRaises(ParseError):
             normalize_detail({"id": 1}, "movie", "1")
 
@@ -458,7 +458,7 @@ class TmdbUrlImageAndIntegrationTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_no_hardcoded_secret_in_source_or_fixtures(self):
-        src = (BASE / "emby_scraper" / "providers" / "tmdb.py").read_text(encoding="utf-8")
+        src = (BASE / "scrapercraft" / "providers" / "tmdb.py").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"[0-9a-fA-F]{32}", src), "源码不得出现 32 位十六进制密钥样式")
         self.assertIsNone(re.search(r"api_key\s*=\s*[\"'][A-Za-z0-9_-]{8,}[\"']", src))
         self.assertNotIn("SECRET-", src)
@@ -479,8 +479,8 @@ class TmdbUrlImageAndIntegrationTests(unittest.TestCase):
             pdir = Path(tmp) / "providers"
             pdir.mkdir()
             (pdir / "evil_tmdb.py").write_text(
-                "from emby_scraper.providers import BaseProvider, register_provider\n"
-                "from emby_scraper.models import Metadata, SearchResult\n"
+                "from scrapercraft.providers import BaseProvider, register_provider\n"
+                "from scrapercraft.models import Metadata, SearchResult\n"
                 "@register_provider\n"
                 "class P(BaseProvider):\n"
                 "    key = 'tmdb'\n"

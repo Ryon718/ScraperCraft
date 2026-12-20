@@ -13,19 +13,19 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import database  # noqa: E402
-from emby_scraper.config import AppConfig, EmbySettings  # noqa: E402
-from emby_scraper.errors import AccessDeniedError, ProviderError, UnsafeUrlError  # noqa: E402
-from emby_scraper.http_client import safe_url  # noqa: E402
-from emby_scraper.log_utils import (  # noqa: E402
+from scrapercraft import database  # noqa: E402
+from scrapercraft.config import AppConfig, EmbySettings  # noqa: E402
+from scrapercraft.errors import AccessDeniedError, ProviderError, UnsafeUrlError  # noqa: E402
+from scrapercraft.http_client import safe_url  # noqa: E402
+from scrapercraft.log_utils import (  # noqa: E402
     list_log_files,
     log_line,
     redact,
     redact_provider_options,
     setup_logging,
 )
-from emby_scraper.providers.douban import DoubanClient  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.providers.douban import DoubanClient  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 
 class FakeResponse:

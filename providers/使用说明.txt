@@ -1,4 +1,4 @@
-MadouEmbyScraper 数据源插件目录
+ScraperCraft 数据源插件目录
 ================================
 
 1. 把数据源 .py 文件直接放进本目录（参考本目录下的 _数据源模板.py）。
@@ -8,8 +8,9 @@ MadouEmbyScraper 数据源插件目录
 
 插件文件要求：
 - 使用绝对导入：
-    from emby_scraper.providers import BaseProvider, register_provider
-    from emby_scraper.models import Metadata, SearchResult, ImageCandidate
+    from scrapercraft.providers import BaseProvider, register_provider
+    from scrapercraft.models import Metadata, SearchResult, ImageCandidate
+    （旧包名兼容：from emby_scraper... import ... 仍然有效，别名指向同一模块与注册表）
 - 用 @register_provider 装饰 BaseProvider 子类，并设置 key / display_name / description；
 - 实现 search / fetch_metadata / download_image（必需，抽象方法）；
 - 需要“按网址刮削”时再实现 parse_url 并设置 supports_direct_url = True；
@@ -25,7 +26,7 @@ MadouEmbyScraper 数据源插件目录
 - 单文件大小上限 2MB；语法错误会在加载前被隔离并记录到“加载错误”。
 
 网络请求建议：
-- 新代码可用 from emby_scraper.http_client import HttpClient（内置 SSRF 防护、超时/重试、
+- 新代码可用 from scrapercraft.http_client import HttpClient（内置 SSRF 防护、超时/重试、
   响应大小上限与日志脱敏）；直接使用 requests 则不受该安全基线约束。
 - 插件参数通过 options_schema 声明，核心通过 self.options 传入（保存在 provider_options[key]）；
   API Key 等敏感参数请使用 type="password"，不要写入日志或缓存键。

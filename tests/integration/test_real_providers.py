@@ -30,9 +30,9 @@ if str(BASE) not in sys.path:
 
 from PIL import Image  # noqa: E402
 
-from emby_scraper.config import MultiSourceSettings, NetworkSettings  # noqa: E402
-from emby_scraper.providers import create_provider  # noqa: E402
-from emby_scraper.providers.scheduler import ProviderPool, ProviderRef  # noqa: E402
+from scrapercraft.config import MultiSourceSettings, NetworkSettings  # noqa: E402
+from scrapercraft.providers import create_provider  # noqa: E402
+from scrapercraft.providers.scheduler import ProviderPool, ProviderRef  # noqa: E402
 
 REPORT_PATH = Path(__file__).resolve().parent / "last_real_run.json"
 

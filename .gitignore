@@ -31,7 +31,7 @@ dist/logs/
 *.lock
 
 # 打包成品（建议走 Release）
-dist/MadouEmbyScraper.exe
+dist/ScraperCraft.exe
 
 # 用户外置插件（保留模板与说明）
 providers/*.py

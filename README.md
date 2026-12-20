@@ -1,14 +1,16 @@
-# MadouEmbyScraper v1.0.0
+# ScraperCraft（刮削工坊）v1.0.0
 
-Emby 影片自动整理工具（Windows 本地运行，独立于 Emby 服务与数据库）。v0.4.0 起具备自动批量整理、第一主演目录、失败任务中心、人工补刮与 SQLite 任务库；v0.5 起数据源完全插件化；v0.6 补齐跨盘移动、冲突处理、演员别名、插件参数表单与 `probe`；v0.7 加入单实例锁、NFO 防覆盖字段、本地缓存、批量暂停与失败中心增强。**v0.8.0 → v1.0.0** 完成框架化升级（2026-12-20 定档：新增配置方案、封面/NFO 预览、NFO 编辑与失败任务手动元数据填空、麻豆趣详情页解析与 `.strm` 扫描修复；仓库：`https://github.com/Ryon718/MadouEmbyScraper`）：多数据源并行调度（超时/重试/健康状态/失败隔离）、字段级合并、可解释匹配评分（缺失字段/证据不足/番号否决）、TMDB 与 Bangumi 内置源（不配置密钥的源会明确失败并被隔离）、**数据库自动备份 + 结构/数据校验的 M1→M4 迁移框架**、演员资料库（禁止相似姓名自动合并）、图片严格校验与图片资产管理、ffprobe 可选探测、字幕关联、只读重复检测、增量扫描、NFO 多 `uniqueid`/差异/保护式增量更新、操作审计 / 崩溃恢复状态机 / 批次撤销（完整性+修改状态校验、无强制跳过）、日志轮转与全链路脱敏、可选 Emby HTTP 刷新联动、数据库备份恢复、9 页签图形界面。
+ScraperCraft（刮削工坊）— 面向私人影视收藏的元数据刮削与整理工具（Windows 本地运行，多源数据由插件化 Provider 提供，兼容 Emby / Kodi 的 NFO 与图片约定，独立于 Emby 服务与数据库）。v0.4.0 起具备自动批量整理、第一主演目录、失败任务中心、人工补刮与 SQLite 任务库；v0.5 起数据源完全插件化；v0.6 补齐跨盘移动、冲突处理、演员别名、插件参数表单与 `probe`；v0.7 加入单实例锁、NFO 防覆盖字段、本地缓存、批量暂停与失败中心增强。**v0.8.0 → v1.0.0** 完成框架化升级（2026-12-20 定档并更名为 ScraperCraft / 刮削工坊：新增配置方案、封面/NFO 预览、NFO 编辑与失败任务手动元数据填空、麻豆趣详情页解析与 `.strm` 扫描修复；仓库：`https://github.com/Ryon718/ScraperCraft`）：多数据源并行调度（超时/重试/健康状态/失败隔离）、字段级合并、可解释匹配评分（缺失字段/证据不足/番号否决）、TMDB 与 Bangumi 内置源（不配置密钥的源会明确失败并被隔离）、**数据库自动备份 + 结构/数据校验的 M1→M4 迁移框架**、演员资料库（禁止相似姓名自动合并）、图片严格校验与图片资产管理、ffprobe 可选探测、字幕关联、只读重复检测、增量扫描、NFO 多 `uniqueid`/差异/保护式增量更新、操作审计 / 崩溃恢复状态机 / 批次撤销（完整性+修改状态校验、无强制跳过）、日志轮转与全链路脱敏、可选 Emby HTTP 刷新联动、数据库备份恢复、9 页签图形界面。
 
 > **数据源说明**：内置豆瓣电影（`douban`）、Bangumi（`bangumi`，免 Key）、TMDB（`tmdb`，需配置 `TMDB_API_KEY` / `TMDB_ACCESS_TOKEN`，未配置时明确失败且不发起请求/不影响其他源）、麻豆趣（`madouqu`，自 v1.0.0 后续修订起内置，经 Cloudflare 需浏览器常规 `Accept`/`Accept-Language` 请求头）。**框架保持开放**：新增网站仍通过 `providers\*.py` 插件接入，无需改动核心代码或重新打包；`providers\` 目录仅保留模板与说明供第三方外置插件使用，`dist\providers\` 不再分发麻豆趣外置副本。
+
+> **更名与兼容（2026-12-20）**：项目原名 MadouEmbyScraper，现更名为 **ScraperCraft（刮削工坊）**；Python 核心包由 `emby_scraper` 更名为 `scrapercraft`，EXE 为 `ScraperCraft.exe`，GitHub 仓库为 `Ryon718/ScraperCraft`；插件目录为 `providers\`，插件体系称 Multi-Source Provider。为兼容既有外置插件与脚本，内置 `emby_scraper` 别名层：`from emby_scraper.providers import BaseProvider` 等旧导入仍然可用，并与 `scrapercraft` 共享同一模块对象与 Provider 注册表；新插件推荐 `from scrapercraft...`。`config.json`、`configs\`、`data\`、`providers\` 位置不变，无需迁移数据。
 
 ---
 
 ## 一、快速开始
 
-1. 运行 `dist\MadouEmbyScraper.exe`（单文件 EXE，约 22MB），或 `运行程序.bat` / `python main.py`；命令行安装依赖可选 `一键安装依赖.bat`。
+1. 运行 `dist\ScraperCraft.exe`（单文件 EXE，约 22MB），或 `运行程序.bat` / `python main.py`；命令行安装依赖可选 `一键安装依赖.bat`。
 2. 打开 **设置** 页：
    - **待扫描源目录**：可添加多个目录；
    - **排除目录**：不扫描的子目录（绝对路径按路径前缀排除；只填目录名则排除任意层级的同名目录）；
@@ -91,7 +93,7 @@ E:\EmbyLibrary
   → 成功：状态=已完成，记录输出路径；失败：保留原文件并登记失败原因
 ```
 
-**唯一可靠匹配规则**（`emby_scraper/matching.py`，只有以下情况才自动刮削，其余进入人工确认）：
+**唯一可靠匹配规则**（`scrapercraft/matching.py`，只有以下情况才自动刮削，其余进入人工确认）：
 
 1. 标题或副标题规范化（全半角、大小写、标点空格）后与搜索关键词**完全相同，且只有一条**；
 2. 提取到番号且只有一条候选的标题/副标题包含该番号；
@@ -212,11 +214,11 @@ E:\EmbyLibrary
 - 安全与隔离：
   - 单个插件加载失败（语法错误、抛异常、没有注册任何数据源）**不会影响程序启动和其他数据源**，错误显示在“数据源管理”页的“插件加载错误”区域并写入日志，`--list-providers` 也会列出错误；
   - 插件不允许覆盖内置数据源的 `key`（例如 `douban`），冲突时加载失败并提示；
-  - 插件只能用绝对导入（`from emby_scraper.providers import BaseProvider, register_provider` 等），不支持相对导入；
+  - 插件只能用绝对导入（`from scrapercraft.providers import BaseProvider, register_provider` 等），不支持相对导入；
   - 修改或删除插件文件后点击“刷新数据源”，插件注册会被卸载重载，内置数据源不受影响。
 - 已实测：在打包后的 EXE 中放入外部插件 `dist\providers\plugdemo.py`，`--list-providers` 能列出该数据源，`--cli organize --provider plugdemo` 成功完成扫描→搜索→元数据→图片→`movie.nfo`→第一主演目录→移动全流程；同时放入的坏插件被隔离并记录错误。
 
-### 2. 插件接口（`emby_scraper/providers/base.py`）
+### 2. 插件接口（`scrapercraft/providers/base.py`）
 
 - `key`（唯一标识，英文小写）、`display_name`、`description`、`supports_direct_url`
 - 必须实现：
@@ -228,8 +230,8 @@ E:\EmbyLibrary
 
 ### 3. 内置数据源
 
-- `emby_scraper/providers/douban.py`：豆瓣电影（`douban`），`parse_url` 支持 `movie.douban.com/subject/<id>/` 与 `m.douban.com/movie/subject/<id>/`。
-- `emby_scraper/providers/madouqu.py`：麻豆趣（`madouqu`），WordPress REST 搜索优先、公开搜索页 HTML 解析回退；`fetch_metadata` 接受数字 ID / slug / 详情页 URL，`parse_url` 支持 `madouqu.com` 的 `movie/post/数字.html`、`archives/数字` 与 `/video/<slug>/`（排除 `/video/tag/`）。详情页解析主文章：标题、演员（`post-tag-label` / “麻豆女郎”段落）、发布日期（`time[datetime]` / JSON-LD `datePublished`）、主图（`og:image` → `twitter:image` → `img.mdqn-article-lead`）；WordPress 文章 ID（如 100608）与影片编号（如 tx6085）分开保存，空 plot 不写空简介。请求经项目 `HttpClient`（SSRF/超时/大小限制）；缺少浏览器常规请求头时站点/Cloudflare 会返回 HTTP 520，程序明确报错且不当成无结果。图片侧通过 Provider 级策略（`image_role_rules` / `optional_image_roles` / `image_role_aliases`）把横版主图作为 poster，并由 `engine` 按字节复制为 `fanart.jpg` / `thumb.jpg`（与 `poster.jpg` 完全一致，不缩放、不压缩）；下载 Referer 优先任务详情页并保证并发安全。外置同名 `providers\madouqu.py` 不再需要，若遗留也不会重复注册或覆盖内置源。
+- `scrapercraft/providers/douban.py`：豆瓣电影（`douban`），`parse_url` 支持 `movie.douban.com/subject/<id>/` 与 `m.douban.com/movie/subject/<id>/`。
+- `scrapercraft/providers/madouqu.py`：麻豆趣（`madouqu`），WordPress REST 搜索优先、公开搜索页 HTML 解析回退；`fetch_metadata` 接受数字 ID / slug / 详情页 URL，`parse_url` 支持 `madouqu.com` 的 `movie/post/数字.html`、`archives/数字` 与 `/video/<slug>/`（排除 `/video/tag/`）。详情页解析主文章：标题、演员（`post-tag-label` / “麻豆女郎”段落）、发布日期（`time[datetime]` / JSON-LD `datePublished`）、主图（`og:image` → `twitter:image` → `img.mdqn-article-lead`）；WordPress 文章 ID（如 100608）与影片编号（如 tx6085）分开保存，空 plot 不写空简介。请求经项目 `HttpClient`（SSRF/超时/大小限制）；缺少浏览器常规请求头时站点/Cloudflare 会返回 HTTP 520，程序明确报错且不当成无结果。图片侧通过 Provider 级策略（`image_role_rules` / `optional_image_roles` / `image_role_aliases`）把横版主图作为 poster，并由 `engine` 按字节复制为 `fanart.jpg` / `thumb.jpg`（与 `poster.jpg` 完全一致，不缩放、不压缩）；下载 Referer 优先任务详情页并保证并发安全。外置同名 `providers\madouqu.py` 不再需要，若遗留也不会重复注册或覆盖内置源。
 - 其他第三方站点：由使用者按 `providers\_数据源模板.py` 编写外置插件放入 `providers\`（源码）或 `dist\providers\`（EXE）。
 
 ---
@@ -251,16 +253,17 @@ E:\EmbyLibrary
 ## 九、项目结构与交付物
 
 ```
-MadouEmbyScraper\
+ScraperCraft\
 ├── main.py                    入口（GUI / CLI / --self-check / --list-providers）
-├── MadouEmbyScraper.spec      PyInstaller 单文件打包配置（console=False，显式声明标准库 hiddenimports）
+├── ScraperCraft.spec         PyInstaller 单文件打包配置（console=False，显式声明标准库/兼容包 hiddenimports）
 ├── requirements.txt / requirements-build.txt
 ├── 一键安装依赖.bat / 运行程序.bat / 打包EXE.bat    统一固定 Python 3.13（GBK / CRLF）
 ├── .gitignore                 忽略本地配置与密钥、任务库、日志、缓存、dist\ 与用户外置插件
 ├── providers\                 外部数据源插件目录（放 .py 即生效）
 │   ├── _数据源模板.py         可复制的插件骨架（下划线开头不加载，含 options_schema 示例）
 │   └── 使用说明.txt
-├── emby_scraper\
+├── scrapercraft\              Python 核心包（原 emby_scraper）
+│   ├── _compat.py             旧包名 emby_scraper → scrapercraft 内存别名层（同一模块对象与注册表）
 │   ├── providers\             内置数据源 douban / bangumi / tmdb / madouqu，及 base / registry / loader / merger / scheduler
 │   ├── engine.py              NFO/图片写入（标题前缀模式 + 资料库固定命名模式）、Provider 图片策略、URL 解析入口
 │   ├── nfo.py                 Emby/Kodi NFO 生成、解析、保护式更新与手动元数据 NFO
@@ -271,17 +274,19 @@ MadouEmbyScraper\
 │   ├── database.py / operations.py / media_library.py / people.py / image_assets.py
 │   ├── http_client.py / duplicates.py / media_info.py / subtitles.py / report.py / workstore.py
 │   └── naming.py / models.py / entities.py / errors.py / paths.py / bootstrap.py / batch.py / cli.py / single_instance.py / log_utils.py
+├── emby_scraper\
+│   └── __init__.py            旧包名兼容别名包（仅此文件；旧插件/脚本 import emby_scraper 仍可用）
 ├── scripts\
 │   └── calibrate_matching.py  匹配评分校准脚本
 ├── tests\
-│   ├── test_*.py              单元与回归测试（545 项：核心、v0.4–v0.9、多源合并、迁移、安全、麻豆趣固定样本、手动 NFO、配置方案）
+│   ├── test_*.py              单元与回归测试（549 项：核心、v0.4–v0.9、多源合并、迁移、安全、麻豆趣固定样本、手动 NFO、配置方案）
 │   ├── gui_smoke.py           GUI 冒烟测试（离线假数据源，含插件/表单/冲突/预览/编辑）
 │   ├── fixtures\              豆瓣 / Bangumi / TMDB 接口样例与麻豆趣详情页固定快照
 │   └── integration\           可选真实数据源 / 真实媒体库结构集成脚本（不混入离线单测）
 ├── config.json                本地配置（首次运行生成；可含密钥，不入库）
 ├── configs\                   多配置方案（本地，不入库）
 ├── data\ / logs\              运行时生成：tasks.db、缓存、备份、日志（不入库）
-├── dist\MadouEmbyScraper.exe  打包后的单文件 EXE（随 GitHub Release 分发，不入库）
+├── dist\ScraperCraft.exe      打包后的单文件 EXE（随 GitHub Release 分发，不入库）
 ├── README.md
 └── CHANGELOG.md               版本更新日志
 ```
@@ -333,7 +338,7 @@ MadouEmbyScraper\
 
 ### 1. 单实例锁（`single_instance.py` + `main.py`）
 - 图形界面启动前对 `data\app.lock` 加操作系统级文件锁（Windows `msvcrt.locking` / POSIX `flock`），进程退出或崩溃由系统自动释放；
-- 已有实例运行时再次启动：弹出“MadouEmbyScraper 已在运行中（PID …，启动于 …），请切换到已打开的窗口”，第二个实例直接退出，不会打开第二个窗口；
+- 已有实例运行时再次启动：弹出“ScraperCraft 已在运行中（PID …，启动于 …），请切换到已打开的窗口”，第二个实例直接退出，不会打开第二个窗口；
 - 仅 GUI 模式加锁；`--cli ...` 命令行模式不加锁，便于脚本与测试使用。
 
 ### 2. NFO 防覆盖字段（`nfo.py` / `engine.py` / `organizer.py`）
@@ -374,7 +379,7 @@ MadouEmbyScraper\
 4. **v0.9.0 能力**：图片严格校验（魔数+Pillow，仅 JPEG/PNG/WebP；按角色宽高比；透明图合成白底；`thumb.jpg` 统一 400×225；拒绝视频扩展名写出）与 `ImageManager`（候选/校验/缓存/选中/锁定/替换/独立重试/去重/写出）；`PeopleManager` 演员库（精确姓名/别名/外部 ID；禁止相似名自动合并；人工合并快照/撤销/拆分；旧 `actor_aliases` 导入）；ffprobe 可选探测（失败不影响刮削）；字幕 sidecar 关联（幂等、只登记）；重复检测只报告不删除；同 Works 多文件/多版本视图；增量扫描（只读，缺失仅标记）；NFO 多 `uniqueid`（仅一个 `default=true`）/解析/差异/保护式更新（`merge` 只补缺失，损坏 NFO 不覆盖，引擎导出 `overwrite=True` 也改走受保护增量补充）。
 5. **v0.9.5 能力**：操作审计 `OperationJournal`（planned→执行→done 写入顺序）与恢复状态机（移动 5 状态、目录安全清理、暂存目录 >24h 无视频才清理、`recovery_runs`）；批次撤销（仅 finished 且全部 done；逐文件校验大小/mtime±2s/指纹/全量 SHA1、资源完整性、源占用、未登记文件、符号链接；blocked 默认整批中止，`--only-ready` 仅撤销全部通过子集；中途失败即停；**无 force**）；`plan_organization` 只读预览与 `--cli organize-preview`；日志轮转（`logs\scraper.log`，默认 5MB×7 份）与脱敏；豆瓣 `safe_url` SSRF 加固；数据库备份/恢复（保留最近 N 份，仅清理自身备份目录且拒绝含视频目录）；可选 Emby 联动（仅 `X-Emby-Token` 请求头，绝不访问 Emby 数据库）。
 6. **CLI 新增**：`--cli organize-preview 关键词 --out 目录 [--pick N]`（只读预览目标目录/冲突/空间/NFO 差异）；`organize` 启动时执行恢复状态机并记录审计批次。
-7. **定档前修订（2026-12-20）**：配置方案（多套目录/数据源设置，自定义名称，存于 `configs\`，删除进 `configs\deleted\`）；封面预览 / NFO 预览 / 清空列表；任务中心、补刮窗口、NFO 预览、批量页的“编辑 NFO”，以及失败任务手动元数据填空生成 NFO（`.bak` 备份、不改任务状态）；麻豆趣详情页解析修复（`/video/<slug>/`、WordPress ID 与影片编号分离、主图/演员/日期）与横版主图入库（`fanart.jpg` / `thumb.jpg` 与 `poster.jpg` 字节一致、不压缩）；`.strm` 加入扫描格式，修复源目录=输出目录或源目录位于输出目录内时被自动排除导致“开始扫描没反应”的问题；插件加载失败回滚注册并脱敏 traceback，`main.py --self-check` 自检打包模块。全量 545 项单元测试 + GUI 冒烟通过。
+7. **定档前修订（2026-12-20）**：配置方案（多套目录/数据源设置，自定义名称，存于 `configs\`，删除进 `configs\deleted\`）；封面预览 / NFO 预览 / 清空列表；任务中心、补刮窗口、NFO 预览、批量页的“编辑 NFO”，以及失败任务手动元数据填空生成 NFO（`.bak` 备份、不改任务状态）；麻豆趣详情页解析修复（`/video/<slug>/`、WordPress ID 与影片编号分离、主图/演员/日期）与横版主图入库（`fanart.jpg` / `thumb.jpg` 与 `poster.jpg` 字节一致、不压缩）；`.strm` 加入扫描格式，修复源目录=输出目录或源目录位于输出目录内时被自动排除导致“开始扫描没反应”的问题；插件加载失败回滚注册并脱敏 traceback，`main.py --self-check` 自检打包模块。全量 549 项单元测试 + GUI 冒烟通过。
 
 ---
 

@@ -13,8 +13,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import AppConfig, ConfigProfiles  # noqa: E402
-from emby_scraper.taskstore import STATUS_SUCCESS, TaskStore  # noqa: E402
+from scrapercraft.config import AppConfig, ConfigProfiles  # noqa: E402
+from scrapercraft.taskstore import STATUS_SUCCESS, TaskStore  # noqa: E402
 
 
 class ConfigProfilesTests(unittest.TestCase):

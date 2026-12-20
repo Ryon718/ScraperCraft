@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MadouEmbyScraper v1.0.0 - Emby 多源刮削与自动整理工具入口。
+"""ScraperCraft（刮削工坊）v1.0.0 - 私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）入口。
 
 用法：
     双击 / python main.py                     启动图形界面（工作台/批量刮削/演员管理/失败任务/数据源管理/设置）
@@ -30,13 +30,13 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-from emby_scraper.bootstrap import ensure_dependencies  # noqa: E402  (仅依赖标准库)
+from scrapercraft.bootstrap import ensure_dependencies  # noqa: E402  (仅依赖标准库)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="MadouEmbyScraper",
-        description="Emby 多源刮削器 v1.0.0：多数据源并行搜索/字段级合并/可解释匹配评分（豆瓣+麻豆趣+TMDB+Bangumi+外置插件）；自动扫描、NFO/封面生成、第一主演整理移动；单实例锁、NFO 防覆盖锁定、结果缓存、批量暂停、失败中心筛选/导出。",
+        prog="ScraperCraft",
+        description="ScraperCraft（刮削工坊）v1.0.0：私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）——多数据源并行搜索/字段级合并/可解释匹配评分（豆瓣+麻豆趣+TMDB+Bangumi+外置插件）；自动扫描、NFO/封面生成、第一主演整理移动；单实例锁、NFO 防覆盖锁定、结果缓存、批量暂停、失败中心筛选/导出。",
     )
     parser.add_argument("--cli", choices=["search", "scrape", "batch", "organize", "probe", "provider-test", "organize-preview"],
                         help="命令行模式：search / scrape / batch / organize / organize-preview（只读预览）/ probe / provider-test；不带此参数则启动图形界面")
@@ -135,7 +135,7 @@ def main(argv=None) -> int:
 
     # 2) 查看数据源列表
     if args.list_providers:
-        from emby_scraper.providers import (
+        from scrapercraft.providers import (
             get_provider_class,
             last_report,
             plugin_dir,
@@ -148,7 +148,7 @@ def main(argv=None) -> int:
             return 1
         health_map = {}
         try:
-            from emby_scraper.paths import db_path
+            from scrapercraft.paths import db_path
             dbp = db_path()
             if dbp.is_file():
                 import sqlite3
@@ -209,7 +209,7 @@ def main(argv=None) -> int:
 
     # 3) 命令行模式
     if args.cli:
-        from emby_scraper.cli import run_cli
+        from scrapercraft.cli import run_cli
         return run_cli(args)
 
     # 4) 图形界面模式
@@ -220,13 +220,13 @@ def main(argv=None) -> int:
         print("请改用命令行模式（--cli），或安装官方 Python（自带 tkinter）。")
         return 1
     # 单实例锁：防止两个图形界面实例同时写任务库 / 移动同一批影片（CLI 模式不加锁）
-    from emby_scraper.paths import lock_file
-    from emby_scraper.single_instance import acquire_instance_lock, release_instance_lock
+    from scrapercraft.paths import lock_file
+    from scrapercraft.single_instance import acquire_instance_lock, release_instance_lock
     lock = acquire_instance_lock(lock_file())
     if lock is None:
-        from emby_scraper.single_instance import InstanceLock
+        from scrapercraft.single_instance import InstanceLock
         holder = InstanceLock(lock_file()).holder_text()
-        msg = "MadouEmbyScraper 已在运行中%s，请切换到已打开的窗口，勿重复启动。" % (
+        msg = "ScraperCraft 已在运行中%s，请切换到已打开的窗口，勿重复启动。" % (
             "（%s）" % holder if holder else "")
         print(msg)
         try:
@@ -234,13 +234,13 @@ def main(argv=None) -> int:
             from tkinter import messagebox as _mb
             _root = tk.Tk()
             _root.withdraw()
-            _mb.showinfo("MadouEmbyScraper", msg)
+            _mb.showinfo("ScraperCraft", msg)
             _root.destroy()
         except Exception:  # noqa: BLE001
             pass
         return 0
     try:
-        from emby_scraper.gui import run_gui
+        from scrapercraft.gui import run_gui
         run_gui()
     finally:
         release_instance_lock()

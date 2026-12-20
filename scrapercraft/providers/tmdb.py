@@ -355,7 +355,7 @@ class TmdbProvider(BaseProvider):
         if self._http_client is None:
             self._http_client = HttpClient(
                 self.network, timeout=self.network.timeout, retries=2,
-                secrets=self._secret_values(), user_agent="MadouEmbyScraper-TMDB",
+                secrets=self._secret_values(), user_agent="ScraperCraft-TMDB",
             )
         return self._http_client
 

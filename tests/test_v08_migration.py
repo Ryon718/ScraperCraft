@@ -28,8 +28,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import database, paths  # noqa: E402
-from emby_scraper.database import (  # noqa: E402
+from scrapercraft import database, paths  # noqa: E402
+from scrapercraft.database import (  # noqa: E402
     LEGACY_TASKS_COLUMNS,
     LEGACY_TASKS_DDL,
     LEGACY_TASKS_INDEXES,
@@ -39,7 +39,7 @@ from emby_scraper.database import (  # noqa: E402
     Migration,
     MigrationError,
 )
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 FIXED_TS = "2025-01-01 10:00:00"
 

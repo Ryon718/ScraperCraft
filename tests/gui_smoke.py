@@ -23,12 +23,12 @@ for p in (str(BASE), str(TESTS)):
 
 from tkinter import messagebox  # noqa: E402
 
-import emby_scraper.gui as gui_module  # noqa: E402
-from emby_scraper import pipeline  # noqa: E402
-from emby_scraper.cache import CachedProvider, ResultCache  # noqa: E402
-from emby_scraper.config import AppConfig  # noqa: E402
-from emby_scraper.gui import RetryDialog, ScraperApp  # noqa: E402
-from emby_scraper.taskstore import (  # noqa: E402
+import scrapercraft.gui as gui_module  # noqa: E402
+from scrapercraft import pipeline  # noqa: E402
+from scrapercraft.cache import CachedProvider, ResultCache  # noqa: E402
+from scrapercraft.config import AppConfig  # noqa: E402
+from scrapercraft.gui import RetryDialog, ScraperApp  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
     FAIL_AMBIGUOUS,
     FAIL_IMAGE,
     FAIL_NETWORK,
@@ -105,7 +105,7 @@ def main() -> int:
         print("数据源列表:", [app.prov_tree.item(i, "values")[:3] for i in prov_rows])
 
         # 0.1) 外部数据源插件：放入 .py 文件 → 点击“刷新数据源”即生效（含错误隔离与移除）
-        from emby_scraper.providers import loader as plugin_loader, reload_plugins
+        from scrapercraft.providers import loader as plugin_loader, reload_plugins
         from test_plugins import PLUGIN_SOURCE
 
         plugin_dir = tmp / "providers"
@@ -414,7 +414,7 @@ def main() -> int:
             print("v0.6 别名+冲突:", sorted(p.name for p in (out3 / "标准演员").iterdir()))
 
             # 真实 DirConflictDialog：自动点击“跳过此影片”，验证返回决策
-            from emby_scraper.gui import ActorAliasDialog, DirConflictDialog
+            from scrapercraft.gui import ActorAliasDialog, DirConflictDialog
 
             def click_skip():
                 for child in app3.winfo_children():
@@ -618,9 +618,9 @@ def main() -> int:
         app8 = ScraperApp(config_file=base8 / "config.json", store=store8)
         app8.withdraw()
         try:
-            from emby_scraper.config import MultiSourceSettings
-            from emby_scraper.models import SearchResult as _SR
-            from emby_scraper.providers.scheduler import ProviderPool as _Pool
+            from scrapercraft.config import MultiSourceSettings
+            from scrapercraft.models import SearchResult as _SR
+            from scrapercraft.providers.scheduler import ProviderPool as _Pool
             assert hasattr(app8, "var_multi_enabled") and hasattr(app8, "lb_multi_priority")
             assert bool(app8.var_multi_enabled.get()) is False, "多源默认关闭"
             rows8 = [app8.prov_tree.item(i, "values") for i in app8.prov_tree.get_children()]
@@ -692,9 +692,9 @@ def main() -> int:
         app95 = ScraperApp(config_file=base95 / "config.json", store=store95)
         app95.withdraw()
         try:
-            from emby_scraper.config import EmbySettings as _ES
-            from emby_scraper.image_assets import ImageManager as _IM
-            from emby_scraper import operations as _ops
+            from scrapercraft.config import EmbySettings as _ES
+            from scrapercraft.image_assets import ImageManager as _IM
+            from scrapercraft import operations as _ops
             for attr in ("btn_backup_now", "btn_restore_backup", "btn_test_emby", "ent_emby_url",
                          "img_tree", "btn_img_download", "btn_img_retry", "library_text",
                          "btn_lib_scan", "btn_lib_report" if hasattr(app95, "btn_lib_report") else "btn_lib_dup",
@@ -718,7 +718,7 @@ def main() -> int:
 
             # 12.2 Emby 测试连接：后台线程 + 队列回主线程（不阻塞事件循环）
             orig_check = _ES  # 保留引用防误删
-            from emby_scraper.integrations.emby import EmbyClient as _EC
+            from scrapercraft.integrations.emby import EmbyClient as _EC
             with mock.patch.object(_EC, "check_connection", return_value={"ok": True, "status": 200,
                                                                           "detail": "成功", "elapsed_ms": 5}):
                 app95.test_emby_connection()

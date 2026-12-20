@@ -19,18 +19,18 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import operations, organizer  # noqa: E402
-from emby_scraper.errors import ProviderError  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata  # noqa: E402
-from emby_scraper.operations import (  # noqa: E402
+from scrapercraft import operations, organizer  # noqa: E402
+from scrapercraft.errors import ProviderError  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata  # noqa: E402
+from scrapercraft.operations import (  # noqa: E402
     OperationJournal,
     prune_backups,
     recover_interrupted_operations,
     undo_batch,
 )
-from emby_scraper.organizer import organize_video, plan_organization  # noqa: E402
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.organizer import organize_video, plan_organization  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 
 def _jpeg(w, h, seed=1):

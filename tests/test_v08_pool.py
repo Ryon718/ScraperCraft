@@ -15,22 +15,22 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import MultiSourceSettings  # noqa: E402
-from emby_scraper.errors import (  # noqa: E402
+from scrapercraft.config import MultiSourceSettings  # noqa: E402
+from scrapercraft.errors import (  # noqa: E402
     NetworkError,
     ParseError,
     ProviderAuthError,
     ProviderError,
     UnsupportedUrlError,
 )
-from emby_scraper.models import Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.providers.scheduler import (  # noqa: E402
+from scrapercraft.models import Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.providers.scheduler import (  # noqa: E402
     ProviderPool,
     ProviderRef,
     SearchBatch,
 )
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 
 class FakeProvider(BaseProvider):

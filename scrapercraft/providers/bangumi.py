@@ -254,7 +254,7 @@ class BangumiProvider(BaseProvider):
         if self._http_client is None:
             self._http_client = HttpClient(
                 self.network, timeout=self.network.timeout, retries=2,
-                user_agent="MadouEmbyScraper/BangumiProvider (https://example.local)",
+                user_agent="ScraperCraft/BangumiProvider (https://example.local)",
             )
         return self._http_client
 

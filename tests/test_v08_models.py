@@ -15,7 +15,7 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.cache import (  # noqa: E402
+from scrapercraft.cache import (  # noqa: E402
     CachedProvider,
     ResultCache,
     metadata_from_dict,
@@ -25,13 +25,13 @@ from emby_scraper.cache import (  # noqa: E402
     search_result_to_dict,
     wrap_provider,
 )
-from emby_scraper.config import (  # noqa: E402
+from scrapercraft.config import (  # noqa: E402
     DEFAULT_MATCH_WEIGHTS,
     AppConfig,
     BackupSettings,
     MultiSourceSettings,
 )
-from emby_scraper.entities import (  # noqa: E402
+from scrapercraft.entities import (  # noqa: E402
     ExternalId,
     FieldSource,
     MediaFile,
@@ -41,7 +41,7 @@ from emby_scraper.entities import (  # noqa: E402
     work_from_metadata,
     work_to_metadata,
 )
-from emby_scraper.models import (  # noqa: E402
+from scrapercraft.models import (  # noqa: E402
     ImageCandidate,
     ImageDownload,
     Metadata,

@@ -17,16 +17,16 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import duplicates, media_info, media_library, subtitles  # noqa: E402
-from emby_scraper.media_info import ProbeResult, probe_video, update_media_probe  # noqa: E402
-from emby_scraper.media_library import (  # noqa: E402
+from scrapercraft import duplicates, media_info, media_library, subtitles  # noqa: E402
+from scrapercraft.media_info import ProbeResult, probe_video, update_media_probe  # noqa: E402
+from scrapercraft.media_library import (  # noqa: E402
     after_scrape_success,
     register_media_file,
     scan_incremental,
 )
-from emby_scraper.models import Metadata  # noqa: E402
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.models import Metadata  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 NOW = "2026-01-01 00:00:00"
 
@@ -258,7 +258,7 @@ class AfterScrapeTests(MediaBase):
         self.assertEqual(row["path"], str(v))
         self.assertEqual(out["subtitles"]["added"], 1)
         # 演员库按精确名关联并保留顺序
-        from emby_scraper.people import PeopleManager
+        from scrapercraft.people import PeopleManager
         pm = PeopleManager(self.store)
         linked = self.store.query(
             "SELECT p.name, wp.ord FROM work_people wp JOIN people p ON p.person_id=wp.person_id "
@@ -351,7 +351,7 @@ class IncrementalScanTests(MediaBase):
             self.assertTrue(p.is_file())
 
     def test_process_incremental_empty_and_single_file(self):
-        from emby_scraper.media_library import process_incremental, ScanReport
+        from scrapercraft.media_library import process_incremental, ScanReport
         empty = process_incremental(self.store, _EmptyProvider(), str(self.root / "out"), ScanReport())
         self.assertEqual(empty["total"], 0)
         src = self.root / "inc"

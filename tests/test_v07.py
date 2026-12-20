@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MadouEmbyScraper v0.7.0 新功能单元测试（离线）。
+"""ScraperCraft v0.7.0 新功能单元测试（离线）。
 
 覆盖：
 1. 单实例锁（acquire / 第二次被拒 / release 后可再获取 / 上下文管理）；
@@ -32,26 +32,26 @@ for _p in (str(BASE), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from emby_scraper import cache as cache_mod  # noqa: E402
-from emby_scraper import cli, engine, nfo, organizer, pipeline, report  # noqa: E402
-from emby_scraper.cache import (  # noqa: E402
+from scrapercraft import cache as cache_mod  # noqa: E402
+from scrapercraft import cli, engine, nfo, organizer, pipeline, report  # noqa: E402
+from scrapercraft.cache import (  # noqa: E402
     CachedProvider,
     ResultCache,
     metadata_from_dict,
     metadata_to_dict,
     wrap_provider,
 )
-from emby_scraper.config import (  # noqa: E402
+from scrapercraft.config import (  # noqa: E402
     AppConfig,
     CacheSettings,
     LibrarySettings,
     NetworkSettings,
 )
-from emby_scraper.errors import NetworkError, ProviderError  # noqa: E402
-from emby_scraper.models import ImageCandidate  # noqa: E402
-from emby_scraper.naming import sanitize_filename  # noqa: E402
-from emby_scraper.single_instance import InstanceLock  # noqa: E402
-from emby_scraper.taskstore import (  # noqa: E402
+from scrapercraft.errors import NetworkError, ProviderError  # noqa: E402
+from scrapercraft.models import ImageCandidate  # noqa: E402
+from scrapercraft.naming import sanitize_filename  # noqa: E402
+from scrapercraft.single_instance import InstanceLock  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
     FAIL_AMBIGUOUS,
     FAIL_IMAGE,
     FAIL_NETWORK,
@@ -160,8 +160,8 @@ class SingleInstanceTests(V07Base):
 class MainSingleInstanceTests(V07Base):
     def test_gui_start_refused_when_instance_lock_held(self):
         import main as main_mod
-        import emby_scraper.gui as gui_mod
-        from emby_scraper import paths as paths_mod
+        import scrapercraft.gui as gui_mod
+        from scrapercraft import paths as paths_mod
 
         # 使用隔离的临时锁文件：避免与正在运行的真实 GUI 实例（data/app.lock）冲突
         with tempfile.TemporaryDirectory(prefix="v07_lock_") as td:

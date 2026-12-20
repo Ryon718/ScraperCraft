@@ -7,13 +7,14 @@
 3. 重启程序，或在界面“数据源管理”页点击“刷新数据源”。
 
 注意：
-- 只能使用绝对导入（from emby_scraper.xxx import ...），不要用相对导入；
+- 只能使用绝对导入（from scrapercraft.xxx import ...），不要用相对导入；
+- 旧包名兼容：from emby_scraper.xxx import ... 仍然有效（别名指向 scrapercraft，同一模块对象与注册表）；新插件请使用 scrapercraft；
 - key 不能与内置数据源重名（内置：douban）；
 - 所有方法只负责“取数据并转成统一模型”，NFO、图片落盘、整理移动由核心引擎完成；
 - 不要在这里修改原始视频文件或写 NFO/图片，核心引擎会统一处理；
 - 可选扩展接口（不实现也能运行）：get_detail / get_images / health_check /
   get_capabilities / download_image_info / close；可选声明 plugin_api = 1；
-- 网络请求可使用 emby_scraper.http_client.HttpClient（SSRF 防护、超时、重试、脱敏）；
+- 网络请求可使用 scrapercraft.http_client.HttpClient（SSRF 防护、超时、重试、脱敏）；
 - 插件与主程序同进程同权限、不是沙箱，只加载可信文件。
 """
 
@@ -25,8 +26,8 @@ from typing import Any, Dict, List, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult
-from emby_scraper.providers import BaseProvider, register_provider
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult
+from scrapercraft.providers import BaseProvider, register_provider
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

@@ -19,13 +19,13 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import batch, engine, naming, nfo  # noqa: E402
-from emby_scraper.engine import existing_assets, plan_outputs, write_assets  # noqa: E402
-from emby_scraper.errors import AccessDeniedError, ProviderError  # noqa: E402
-from emby_scraper.images import decode_image, make_thumbnail, save_jpeg  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers.base import BaseProvider  # noqa: E402
-from emby_scraper.providers.douban import (  # noqa: E402
+from scrapercraft import batch, engine, naming, nfo  # noqa: E402
+from scrapercraft.engine import existing_assets, plan_outputs, write_assets  # noqa: E402
+from scrapercraft.errors import AccessDeniedError, ProviderError  # noqa: E402
+from scrapercraft.images import decode_image, make_thumbnail, save_jpeg  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers.base import BaseProvider  # noqa: E402
+from scrapercraft.providers.douban import (  # noqa: E402
     DoubanClient,
     DoubanProvider,
     normalize_detail,
@@ -456,7 +456,7 @@ class DoubanClientTests(unittest.TestCase):
             FakeResponse(data=load_json("suggest.json"), url="https://movie.douban.com/j/subject_suggest"),
         ])
         client = DoubanClient(interval=0.3, session=sess)
-        with mock.patch("emby_scraper.providers.douban.time.sleep"):
+        with mock.patch("scrapercraft.providers.douban.time.sleep"):
             results = client.search("流浪地球")
         self.assertTrue(results)
         self.assertEqual(len(sess.calls), 2)

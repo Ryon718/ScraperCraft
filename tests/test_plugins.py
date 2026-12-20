@@ -17,8 +17,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import pipeline  # noqa: E402
-from emby_scraper.providers import (  # noqa: E402
+from scrapercraft import pipeline  # noqa: E402
+from scrapercraft.providers import (  # noqa: E402
     available_providers,
     create_provider,
     import_plugin_file,
@@ -28,10 +28,10 @@ from emby_scraper.providers import (  # noqa: E402
     provider_source,
     reload_plugins,
 )
-from emby_scraper.providers import loader  # noqa: E402
-from emby_scraper.providers import registry as provider_registry  # noqa: E402
-from emby_scraper.providers.douban import DoubanProvider  # noqa: E402
-from emby_scraper.taskstore import STATUS_SUCCESS, TaskStore  # noqa: E402
+from scrapercraft.providers import loader  # noqa: E402
+from scrapercraft.providers import registry as provider_registry  # noqa: E402
+from scrapercraft.providers.douban import DoubanProvider  # noqa: E402
+from scrapercraft.taskstore import STATUS_SUCCESS, TaskStore  # noqa: E402
 
 PLUGIN_NAME = "plugdemo"
 
@@ -40,8 +40,8 @@ import io
 
 from PIL import Image
 
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult
-from emby_scraper.providers import BaseProvider, register_provider
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult
+from scrapercraft.providers import BaseProvider, register_provider
 
 
 @register_provider
@@ -217,7 +217,7 @@ class PluginTests(unittest.TestCase):
     def test_failed_plugin_rolls_back_partial_registration(self):
         """插件注册到一半抛异常时撤销已注册项，避免残留半注册数据源影响其他插件。"""
         partial = r'''# -*- coding: utf-8 -*-
-from emby_scraper.providers import BaseProvider, register_provider
+from scrapercraft.providers import BaseProvider, register_provider
 
 @register_provider
 class PartialSource(BaseProvider):

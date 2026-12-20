@@ -14,8 +14,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.config import DEFAULT_MATCH_WEIGHTS  # noqa: E402
-from emby_scraper.matching import (  # noqa: E402
+from scrapercraft.config import DEFAULT_MATCH_WEIGHTS  # noqa: E402
+from scrapercraft.matching import (  # noqa: E402
     MatchBreakdown,
     MatchDecision,
     auto_pick,
@@ -28,8 +28,8 @@ from emby_scraper.matching import (  # noqa: E402
     score_candidate,
     verify_metadata_match,
 )
-from emby_scraper.models import Metadata, SearchResult  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.models import Metadata, SearchResult  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 
 def full_query(**overrides):

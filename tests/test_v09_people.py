@@ -14,8 +14,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.people import PeopleManager  # noqa: E402
-from emby_scraper.taskstore import TaskStore  # noqa: E402
+from scrapercraft.people import PeopleManager  # noqa: E402
+from scrapercraft.taskstore import TaskStore  # noqa: E402
 
 NOW = "2026-01-01 00:00:00"
 

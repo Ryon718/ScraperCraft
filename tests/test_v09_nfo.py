@@ -14,8 +14,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import nfo  # noqa: E402
-from emby_scraper.models import Metadata  # noqa: E402
+from scrapercraft import nfo  # noqa: E402
+from scrapercraft.models import Metadata  # noqa: E402
 
 
 def make_meta(**kw):
@@ -260,9 +260,9 @@ class EngineExportProtectionTests(unittest.TestCase):
     def test_engine_write_assets_overwrite_preserves_manual_nfo(self):
         import io
         from PIL import Image
-        from emby_scraper import engine
-        from emby_scraper.errors import ProviderError
-        from emby_scraper.providers.base import BaseProvider
+        from scrapercraft import engine
+        from scrapercraft.errors import ProviderError
+        from scrapercraft.providers.base import BaseProvider
 
         def jpeg(w, h, seed):
             im = Image.effect_noise((w, h), 50 + seed).convert("RGB")

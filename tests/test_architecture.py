@@ -16,11 +16,11 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper import engine  # noqa: E402
-from emby_scraper.config import AppConfig, NetworkSettings  # noqa: E402
-from emby_scraper.errors import ProviderError  # noqa: E402
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers import (  # noqa: E402
+from scrapercraft import engine  # noqa: E402
+from scrapercraft.config import AppConfig, NetworkSettings  # noqa: E402
+from scrapercraft.errors import ProviderError  # noqa: E402
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers import (  # noqa: E402
     BaseProvider,
     available_providers,
     create_provider,
@@ -29,7 +29,7 @@ from emby_scraper.providers import (  # noqa: E402
     register_provider,
     unregister_provider,
 )
-from emby_scraper.providers.douban import DoubanProvider  # noqa: E402
+from scrapercraft.providers.douban import DoubanProvider  # noqa: E402
 
 
 def make_jpeg(width: int = 600, height: int = 900, seed: int = 0) -> bytes:

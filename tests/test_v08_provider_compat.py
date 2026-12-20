@@ -13,8 +13,8 @@ BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from emby_scraper.models import ImageCandidate, ImageDownload, Metadata, SearchResult  # noqa: E402
-from emby_scraper.providers import (  # noqa: E402
+from scrapercraft.models import ImageCandidate, ImageDownload, Metadata, SearchResult  # noqa: E402
+from scrapercraft.providers import (  # noqa: E402
     BaseProvider,
     available_providers,
     create_provider,
@@ -29,12 +29,12 @@ from emby_scraper.providers import (  # noqa: E402
     reload_plugins,
     unregister_provider,
 )
-from emby_scraper.providers import registry as provider_registry  # noqa: E402
-from emby_scraper.providers.douban import DoubanProvider  # noqa: E402
+from scrapercraft.providers import registry as provider_registry  # noqa: E402
+from scrapercraft.providers.douban import DoubanProvider  # noqa: E402
 
 LEGACY_PLUGIN = r'''# -*- coding: utf-8 -*-
-from emby_scraper.models import ImageCandidate, Metadata, SearchResult
-from emby_scraper.providers import BaseProvider, register_provider
+from scrapercraft.models import ImageCandidate, Metadata, SearchResult
+from scrapercraft.providers import BaseProvider, register_provider
 
 
 @register_provider
