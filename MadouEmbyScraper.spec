@@ -1,0 +1,70 @@
+# -*- mode: python ; coding: utf-8 -*-
+
+# 标准库：外置插件在运行时动态导入，PyInstaller 静态分析看不到这些依赖，
+# 必须在 hiddenimports 中显式声明，否则 EXE 内会报 ModuleNotFoundError。
+standard_hiddenimports = [
+    'html',
+    'html.parser',
+    'html.entities',
+    'urllib',
+    'urllib.parse',
+    'urllib.request',
+    'urllib.error',
+]
+business_hiddenimports = [
+    'emby_scraper.providers.douban',
+    'emby_scraper.providers.tmdb',
+    'emby_scraper.providers.bangumi',
+    'emby_scraper.providers.madouqu',
+    'emby_scraper.providers.scheduler',
+    'emby_scraper.providers.merger',
+    'emby_scraper.http_client',
+    'emby_scraper.database',
+    'emby_scraper.entities',
+    'emby_scraper.workstore',
+    'emby_scraper.images',
+    'emby_scraper.image_assets',
+    'emby_scraper.people',
+    'emby_scraper.media_info',
+    'emby_scraper.subtitles',
+    'emby_scraper.duplicates',
+    'emby_scraper.media_library',
+    'emby_scraper.operations',
+    'emby_scraper.log_utils',
+    'emby_scraper.integrations.emby',
+    'emby_scraper.integrations',
+]
+a = Analysis(
+    ['main.py'],
+    pathex=['.'],
+    binaries=[],
+    datas=[],
+    hiddenimports=standard_hiddenimports + business_hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name='MadouEmbyScraper',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

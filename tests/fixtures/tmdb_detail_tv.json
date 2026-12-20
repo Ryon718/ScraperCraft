@@ -1,0 +1,24 @@
+{
+  "id": 1396,
+  "name": "绝命毒师",
+  "original_name": "Breaking Bad",
+  "overview": "一名高中化学老师转型制毒。",
+  "first_air_date": "2008-01-20",
+  "episode_run_time": [47],
+  "number_of_episodes": 62,
+  "vote_average": 8.9,
+  "genres": [{"id": 18, "name": "剧情"}],
+  "production_countries": [{"name": "美国"}],
+  "spoken_languages": [{"english_name": "English", "name": "English"}],
+  "production_companies": [{"name": "Sony Pictures Television"}],
+  "created_by": [{"name": "Vince Gilligan"}],
+  "external_ids": {"imdb_id": "tt0903747", "tvdb_id": 81189},
+  "credits": {
+    "cast": [{"name": "Bryan Cranston", "order": 0}, {"name": "Aaron Paul", "order": 1}],
+    "crew": []
+  },
+  "images": {
+    "posters": [],
+    "backdrops": [{"file_path": "/tbb.jpg", "width": 1920, "height": 1080, "iso_639_1": null}]
+  }
+}

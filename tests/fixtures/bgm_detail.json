@@ -1,0 +1,29 @@
+{
+  "id": 311,
+  "name": "千と千尋の神隠し",
+  "name_cn": "千与千寻",
+  "date": "2001-07-20",
+  "summary": "十岁的少女千寻与父母一起从都市搬家到了乡下。",
+  "eps": 1,
+  "total_episodes": 1,
+  "platform": "剧场版",
+  "rating": {"rank": 29, "total": 28265, "score": 8.6},
+  "images": {
+    "large": "https://lain.bgm.tv/pic/cover/l/9d/fc/311_GAg3x.jpg",
+    "common": "https://lain.bgm.tv/r/400/pic/cover/l/9d/fc/311_GAg3x.jpg"
+  },
+  "infobox": [
+    {"key": "中文名", "value": "千与千寻"},
+    {"key": "别名", "value": [{"v": "千与千寻的神隐"}, {"v": "Spirited Away"}]},
+    {"key": "片长", "value": "124分钟"},
+    {"key": "导演", "value": "宮崎駿"},
+    {"key": "主演", "value": "柊瑠美、入野自由"},
+    {"key": "动画制作", "value": "吉卜力工作室"},
+    {"key": "国家/地区", "value": "日本"}
+  ],
+  "tags": [
+    {"name": "宫崎骏", "count": 9411}, {"name": "吉卜力", "count": 6150},
+    {"name": "剧场版", "count": 4866}, {"name": "2001", "count": 2300},
+    {"name": "奇幻", "count": 2987}, {"name": "治愈", "count": 1421}
+  ]
+}

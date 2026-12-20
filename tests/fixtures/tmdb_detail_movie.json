@@ -1,0 +1,34 @@
+{
+  "id": 93456,
+  "title": "流浪地球",
+  "original_title": "The Wandering Earth",
+  "overview": "太阳即将毁灭，人类启动流浪地球计划。",
+  "release_date": "2019-02-05",
+  "runtime": 125,
+  "vote_average": 7.4,
+  "genres": [{"id": 878, "name": "科幻"}, {"id": 18, "name": "剧情"}],
+  "production_countries": [{"iso_3166_1": "CN", "name": "中国大陆"}],
+  "spoken_languages": [{"english_name": "Mandarin", "iso_639_1": "zh", "name": "普通话"}],
+  "production_companies": [{"id": 1, "name": "中国电影股份有限公司"}],
+  "belongs_to_collection": {"id": 100, "name": "流浪地球系列"},
+  "external_ids": {"imdb_id": "tt7605074", "tvdb_id": null},
+  "credits": {
+    "cast": [
+      {"name": "屈楚萧", "order": 1},
+      {"name": "吴京", "order": 0},
+      {"name": "李光洁", "order": 2}
+    ],
+    "crew": [
+      {"name": "郭帆", "job": "Director"},
+      {"name": "某编剧", "job": "Screenplay"}
+    ]
+  },
+  "images": {
+    "posters": [{"file_path": "/p1.jpg"}, {"file_path": "/p2.jpg"}],
+    "backdrops": [
+      {"file_path": "/b1.jpg", "width": 1920, "height": 1080, "iso_639_1": "xx"},
+      {"file_path": "/b2.jpg", "width": 1280, "height": 720, "iso_639_1": null},
+      {"file_path": "/b1.jpg", "width": 1920, "height": 1080, "iso_639_1": "xx"}
+    ]
+  }
+}

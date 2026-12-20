@@ -1,0 +1,13 @@
+{
+  "data": [
+    {"id": 311, "name": "千と千尋の神隠し", "name_cn": "千与千寻", "date": "2001-07-20", "type": 2,
+     "image": "https://lain.bgm.tv/pic/cover/l/9d/fc/311_GAg3x.jpg",
+     "images": {"large": "https://lain.bgm.tv/pic/cover/l/9d/fc/311_GAg3x.jpg",
+                "common": "https://lain.bgm.tv/r/400/pic/cover/l/9d/fc/311_GAg3x.jpg"},
+     "rating": {"score": 8.6}, "eps": 1},
+    {"id": 136213, "name": "ハルチカ", "name_cn": "", "date": "2016-01-06", "type": 2,
+     "image": "https://lain.bgm.tv/pic/cover/l/f9/73/136213_0owF9.jpg", "images": {}, "rating": {}},
+    {"id": "bad", "name": ""}
+  ],
+  "total": 2, "limit": 3, "offset": 0
+}

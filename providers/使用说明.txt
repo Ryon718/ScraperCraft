@@ -1,0 +1,34 @@
+MadouEmbyScraper 数据源插件目录
+================================
+
+1. 把数据源 .py 文件直接放进本目录（参考本目录下的 _数据源模板.py）。
+2. 文件名以 _ 开头的是模板/草稿，不会被加载；正式文件请改成普通名字，例如 my_source.py。
+3. 重启程序，或在界面“数据源管理”页点击“刷新数据源”，新数据源会出现在默认数据源下拉框。
+4. 修改/删除插件文件后同样点击“刷新数据源”即可重新加载。
+
+插件文件要求：
+- 使用绝对导入：
+    from emby_scraper.providers import BaseProvider, register_provider
+    from emby_scraper.models import Metadata, SearchResult, ImageCandidate
+- 用 @register_provider 装饰 BaseProvider 子类，并设置 key / display_name / description；
+- 实现 search / fetch_metadata / download_image（必需，抽象方法）；
+- 需要“按网址刮削”时再实现 parse_url 并设置 supports_direct_url = True；
+- 可选扩展接口（全部有默认实现，不实现也能运行）：
+    get_detail(subject_id)                # 默认调用 fetch_metadata
+    get_images(subject_id, meta=None)     # 默认由 poster_urls / fanart_candidates 生成
+    health_check()                        # 默认 {"ok": True, "status": "unknown", ...}
+    get_capabilities()                    # 默认按类属性推导能力声明
+    download_image_info(url)              # 默认包装 download_image -> ImageDownload
+    close()                               # 释放会话（可选）
+- 可选在模块顶层声明 plugin_api = 1（插件接口版本，缺失视为 1，不影响旧插件）；
+- 不要使用相对导入（from .xxx import），不要覆盖内置数据源的 key（例如 douban）；
+- 单文件大小上限 2MB；语法错误会在加载前被隔离并记录到“加载错误”。
+
+网络请求建议：
+- 新代码可用 from emby_scraper.http_client import HttpClient（内置 SSRF 防护、超时/重试、
+  响应大小上限与日志脱敏）；直接使用 requests 则不受该安全基线约束。
+- 插件参数通过 options_schema 声明，核心通过 self.options 传入（保存在 provider_options[key]）；
+  API Key 等敏感参数请使用 type="password"，不要写入日志或缓存键。
+
+安全提示：插件代码与主程序运行在同一进程、拥有同等权限，不是沙箱；只加载你信任的插件文件。
+加载失败不会影响程序启动：具体错误会在“数据源管理”页的“加载错误”区域显示。

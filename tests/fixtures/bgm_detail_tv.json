@@ -1,0 +1,20 @@
+{
+  "id": 12345,
+  "name": "Test Anime",
+  "name_cn": "测试番剧",
+  "date": "2020-04-05",
+  "summary": "测试简介",
+  "eps": 12,
+  "total_episodes": 12,
+  "platform": "TV",
+  "rating": {"score": 7.5},
+  "images": {"large": "https://lain.bgm.tv/pic/cover/l/aa.jpg"},
+  "infobox": [
+    {"key": "别名", "value": [{"v": "测试别名"}]},
+    {"key": "声优", "value": "声优甲、声优乙"},
+    {"key": "监督", "value": "监督甲"},
+    {"key": "语言", "value": "日语"},
+    {"key": "别名2", "value": "x"}
+  ],
+  "tags": [{"name": "科幻"}, {"name": "冒险"}]
+}

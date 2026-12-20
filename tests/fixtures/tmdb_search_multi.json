@@ -1,0 +1,10 @@
+{
+  "page": 1,
+  "results": [
+    {"id": 93456, "media_type": "movie", "title": "流浪地球", "original_title": "The Wandering Earth", "release_date": "2019-02-05", "poster_path": "/p1.jpg", "popularity": 50.5, "vote_average": 7.2, "overview": "太阳即将毁灭"},
+    {"id": 1396, "media_type": "tv", "name": "绝命毒师", "original_name": "Breaking Bad", "first_air_date": "2008-01-20", "poster_path": "/tv.jpg", "popularity": 80.2, "vote_average": 8.9},
+    {"id": 999, "media_type": "person", "name": "吴京", "popularity": 30.0},
+    {"id": 35267208, "media_type": "movie", "title": "流浪地球2", "original_title": "The Wandering Earth II", "release_date": "2023-01-22", "poster_path": "", "popularity": 40.0}
+  ],
+  "total_results": 4
+}

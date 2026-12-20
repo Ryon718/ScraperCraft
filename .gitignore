@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# 构建产物
+build/
+_dist*/
+_build*/
+*.toc
+
+# 本地配置与密钥
+config.json
+configs/
+dist/config.json
+dist/configs/
+.env
+.env.*
+
+# 运行时数据与日志
+data/
+dist/data/
+logs/
+dist/logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# 打包成品（建议走 Release）
+dist/MadouEmbyScraper.exe
+
+# 用户外置插件（保留模板与说明）
+providers/*.py
+!providers/_数据源模板.py
+dist/providers/*.py
+!dist/providers/_数据源模板.py
+dist/providers/plugin_loaded_marker.txt
+
+# 临时与备份
+_tmp*/
+*.bak
+*.tmp
+
+# 定档补充：整个 dist（EXE、运行数据、插件副本）不入库，EXE 走 GitHub Release
+dist/
+tests/integration/last_real_*.json
