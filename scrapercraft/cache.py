@@ -27,7 +27,10 @@ from typing import Any, Dict, List, Optional
 from .models import ImageCandidate, ImageDownload, Metadata, SearchResult
 
 DEFAULT_TTL_SECONDS = 24 * 3600
-_CACHE_VERSION = 2
+# v3：poster_urls / fanart_candidates 属于 Provider 选图逻辑的产物，会随插件实现变化。
+# 旧版本缓存把竖版海报 URL 固化进元数据，插件改用横版背景图后仍命中旧缓存，
+# 导致新选图逻辑长期不生效。提升版本让历史缓存自动失效。
+_CACHE_VERSION = 3
 
 
 def options_fingerprint(options: Any) -> str:
@@ -37,6 +40,32 @@ def options_fingerprint(options: Any) -> str:
     except (TypeError, ValueError):
         raw = repr(options)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def provider_fingerprint(provider: Any) -> str:
+    """Provider 实现指纹：把影响元数据/选图结果的类级策略纳入缓存键。
+
+    插件（外置 .py）改动选图逻辑或图片策略后，即使参数与 TTL 未变，也不应命中最早
+    缓存的元数据（其中 poster_urls / fanart_candidates 是旧逻辑的产物）。这里对关键
+    类属性取稳定摘要；仅存摘要，不暴露 Key 或完整 URL。内置源无这些属性时退化为
+    仅 key + 显示名，行为与历史一致。
+    """
+    attrs = (
+        "image_role_rules", "image_role_aliases", "optional_image_roles", "image_roles",
+    )
+    payload: Dict[str, Any] = {}
+    for name in attrs:
+        value = getattr(provider, name, None)
+        if value is not None:
+            try:
+                payload[name] = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                payload[name] = repr(value)
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        raw = repr(payload)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _norm_key(key: Any) -> str:
@@ -301,6 +330,8 @@ class CachedProvider:
         object.__setattr__(self, "_cache", cache)
         # 参数指纹：同一数据源修改 API Key / 站点参数后不会命中旧缓存（只存摘要，不存明文）
         object.__setattr__(self, "_options_fp", options_fingerprint(getattr(inner, "options", None)))
+        # 实现指纹：Provider 的选图/图片策略变化时旧元数据缓存自动失效（v3）
+        object.__setattr__(self, "_provider_fp", provider_fingerprint(inner))
 
     # 其余属性 / 方法（key、display_name、description、supports_direct_url、options、
     # parse_url、client ...）全部转发给内部 Provider；注意本类不继承 BaseProvider，
@@ -321,7 +352,7 @@ class CachedProvider:
 
     def search(self, keyword: str, limit: int = 20) -> List[SearchResult]:
         cache = self.cache
-        key = [str(keyword or "").strip().lower(), int(limit or 20), self._options_fp]
+        key = [str(keyword or "").strip().lower(), int(limit or 20), self._options_fp, self._provider_fp]
         cached = cache.get("search:%s" % self.inner.key, key)
         if isinstance(cached, list):
             results: List[SearchResult] = []
@@ -337,7 +368,7 @@ class CachedProvider:
     def fetch_metadata(self, subject_id: str) -> Metadata:
         cache = self.cache
         sid = str(subject_id)
-        key = [sid, self._options_fp]
+        key = [sid, self._options_fp, self._provider_fp]
         cached = cache.get("meta:%s" % self.inner.key, key)
         if isinstance(cached, dict):
             return metadata_from_dict(cached)

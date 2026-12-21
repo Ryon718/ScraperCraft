@@ -1,5 +1,12 @@
 # 更新日志（CHANGELOG）
 
+## 修复：ThePornDB 外置插件海报方向（2026-12-21）
+
+- **根因**：元数据缓存（TTL 24h）固化了旧插件抓取的竖版 `poster_urls`（`thumb.theporndb.net/.../800x1200`），插件改用横版背景图后仍命中旧缓存；核心引擎的 `image_role_aliases` 又把竖版 poster 复制给 fanart / thumb，导致三张全变竖版。
+- **插件**：`dist/providers/theporndb3.py` 补齐 `image_role_rules={"poster":(0.4,4.0,False)}` 与 `image_role_aliases={"fanart":"poster","thumb":"poster"}`，横版背景图可作海报、三图同字节不裁切。
+- **缓存（软件本体）**：`_CACHE_VERSION` 2→3 让历史缓存自动失效；新增 `provider_fingerprint()` 把图片策略纳入缓存键，插件选图逻辑变化即自动失效，不再需要手动清缓存。
+- **验证**：新增 4 项缓存失效回归测试；全量 553 项单元测试 + GUI 冒烟通过；真实 API 端到端产出横版 1499×944 三图同字节；新 EXE `--self-check` / `--list-providers` 正常。
+
 ## 项目更名：ScraperCraft（刮削工坊）（2026-12-20）
 
 - 项目由 MadouEmbyScraper 更名为 **ScraperCraft（刮削工坊）**，定位“私人影视收藏的元数据刮削与整理工坊”（兼容 Emby / Kodi NFO 与图片约定；主打多源插件化刮削）；EXE 改为 `ScraperCraft.exe`（`ScraperCraft.spec`），GitHub 仓库改为 `Ryon718/ScraperCraft`，插件体系称 Multi-Source Provider（沿用 `providers\` 目录与 `BaseProvider` / `register_provider` API）。
