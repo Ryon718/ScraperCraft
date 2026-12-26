@@ -98,6 +98,24 @@ class ProbeTests(MediaBase):
         self.assertEqual(calls[0][0][0], "C:/bin/ffprobe.exe")
         self.assertIn("-show_streams", calls[0][0])
 
+    def test_probe_hides_console_window_on_windows(self):
+        v = self.make_video(self.root)
+        kwargs_seen = {}
+
+        def runner(cmd, **kwargs):
+            kwargs_seen.update(kwargs)
+            return _completed(FFPROBE_JSON)
+
+        r = probe_video(v, ffprobe_path="C:/bin/ffprobe.exe", runner=runner)
+        self.assertTrue(r.ok, r.reason)
+        self.assertTrue(kwargs_seen.get("capture_output"))
+        if os.name == "nt":
+            flags = int(kwargs_seen.get("creationflags") or 0)
+            self.assertTrue(flags & int(subprocess.CREATE_NO_WINDOW),
+                            "Windows 下启动 ffprobe 必须隐藏控制台窗口（CREATE_NO_WINDOW）")
+        else:
+            self.assertNotIn("creationflags", kwargs_seen)
+
     def test_probe_failures_return_reason_not_raise(self):
         v = self.make_video(self.root)
 

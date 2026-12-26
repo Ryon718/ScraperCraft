@@ -11,20 +11,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Sequence
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from .config import VIDEO_EXTS
+from .paths import cache_dir as default_cache_dir
 
 try:  # Pillow >= 9.1
     _LANCZOS = Image.Resampling.LANCZOS
+    _BICUBIC = Image.Resampling.BICUBIC
 except AttributeError:  # pragma: no cover - 旧版 Pillow
     _LANCZOS = Image.LANCZOS
+    _BICUBIC = Image.BICUBIC
 
 MAX_IMAGE_BYTES = 30 * 1024 * 1024
 MAX_IMAGE_PIXELS = 80_000_000
@@ -188,6 +192,208 @@ def save_jpeg(im: Image.Image, path, quality: int = 92) -> None:
     os.replace(tmp, path)
 
 
+# ------------------------------------------------------------------ Poster 水印（最终输出阶段）
+
+
+def _watermark_labels(labels: Optional[Sequence[Any]]) -> list:
+    """归一化水印标签：只保留三项，固定顺序「中文字幕 + 破解 + LTX」。"""
+    values = {str(x).strip() for x in (labels or []) if str(x or "").strip()}
+    return [name for name in ("中文字幕", "破解", "LTX") if name in values]
+
+
+_WATERMARK_COLORS = {
+    "中文字幕": (30, 100, 210, 190),
+    "破解": (198, 40, 40, 190),
+    "LTX": (128, 62, 178, 190),
+}
+_CUSTOM_WATERMARK_COLORS = (
+    (20, 145, 140, 190),   # 青绿
+    (215, 120, 30, 190),   # 橙
+    (105, 85, 185, 190),   # 紫
+)
+
+
+def _watermark_font(size: int):
+    """优先使用系统中文字体（加粗），找不到时回退默认字体，绝不因字体缺失失败。"""
+    candidates = [
+        str(os.environ.get("SCRAPERCRAFT_WATERMARK_FONT") or ""),
+        "C:/Windows/Fonts/msyhbd.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:  # noqa: BLE001 - 字体损坏则尝试下一个
+            continue
+    return ImageFont.load_default()
+
+
+def apply_resolution_badge(im: Image.Image, label: str) -> Image.Image:
+    """在海报右下角绘制深色半透明分辨率角标（如 1080P / 4K），返回同尺寸新图。"""
+    rgb = to_jpeg_rgb(im)
+    text = str(label or "").strip().upper()
+    if not text:
+        return rgb.copy()
+    width, height = rgb.size
+    font_size = max(12, min(34, min(width, height) // 16))
+    font = _watermark_font(font_size)
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
+    box = probe.textbbox((0, 0), text, font=font)
+    text_w = max(1, box[2] - box[0])
+    text_h = max(1, box[3] - box[1])
+    pad_x = max(6, font_size // 2)
+    pad_y = max(3, font_size // 5)
+    margin = max(4, min(width, height) // 50)
+    badge_w = text_w + 2 * pad_x
+    badge_h = text_h + 2 * pad_y
+    badge = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+    ImageDraw.Draw(badge).rounded_rectangle(
+        (0, 0, badge_w - 1, badge_h - 1), radius=max(3, font_size // 5),
+        fill=(0, 0, 0, 165),
+    )
+    ImageDraw.Draw(badge).text(
+        (pad_x - box[0], pad_y - box[1]), text, font=font, fill=(255, 255, 255, 255)
+    )
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    x = max(0, width - badge_w - margin)
+    y = max(0, height - badge_h - margin)
+    layer.alpha_composite(badge, (int(x), int(y)))
+    return Image.alpha_composite(rgb.convert("RGBA"), layer).convert("RGB")
+
+
+def apply_custom_watermark_badges(im: Image.Image, custom_text: Optional[Any]) -> Image.Image:
+    """在海报左上角绘制自定义文字横向半透明胶囊标签（最多 3 组，按青绿/橙/紫着色）。
+
+    与右上角斜角快捷标签、右下角分辨率角标分区显示，长文字自动缩小字号并限制宽度，
+    不会沿对角线漂移到画面中部或遮挡封面主体。
+    """
+    from .poster_watermarks import parse_custom_labels
+    words = parse_custom_labels(custom_text)
+    rgb = to_jpeg_rgb(im)
+    if not words:
+        return rgb.copy()
+    width, height = rgb.size
+    base_size = max(12, min(36, min(width, height) // 18))
+    margin = max(4, min(width, height) // 50)
+    gap = max(2, margin // 2)
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
+    y = margin
+    for idx, text in enumerate(words):
+        size = max(12, min(base_size, int(width * 0.85 / max(1, len(text)))))
+        font = _watermark_font(size)
+        box = probe.textbbox((0, 0), text, font=font)
+        text_w = max(1, box[2] - box[0])
+        text_h = max(1, box[3] - box[1])
+        pad_x = max(6, size // 2)
+        pad_y = max(3, size // 5)
+        badge_w = min(max(1, width - 2 * margin), text_w + 2 * pad_x)
+        badge_h = text_h + 2 * pad_y
+        if y + badge_h > height - margin:
+            break
+        badge = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+        drawer = ImageDraw.Draw(badge)
+        color = _CUSTOM_WATERMARK_COLORS[idx % len(_CUSTOM_WATERMARK_COLORS)]
+        drawer.rounded_rectangle(
+            (0, 0, badge_w - 1, badge_h - 1), radius=max(3, size // 5), fill=color
+        )
+        drawer.text((pad_x - box[0], pad_y - box[1]), text, font=font,
+                    fill=(255, 255, 255, 255))
+        layer.alpha_composite(badge, (int(margin), int(y)))
+        y += badge_h + gap
+    return Image.alpha_composite(rgb.convert("RGBA"), layer).convert("RGB")
+
+
+def apply_poster_watermark(im: Image.Image, labels: Optional[Sequence[Any]],
+                           *, resolution: Optional[str] = None,
+                           custom_text: Optional[Any] = None) -> Image.Image:
+    """在海报右上角绘制斜角半透明标签、左上角绘制自定义文字胶囊、右下角绘制分辨率角标。
+
+    破解 = 红色半透明；中文字幕 = 蓝色半透明；LTX = 紫色半透明；
+    自定义文字按青绿 / 橙 / 紫依次着色，字长时自动缩小字号。
+    斜角标签沿右上角对角线错开，最多 3 项，只占右上角边缘区域，不遮挡海报主体。
+    无标签且无分辨率时原样返回副本（不缩放、不裁切原图）。
+    """
+    from .poster_watermarks import parse_custom_labels
+    values = _watermark_labels(labels)
+    custom = parse_custom_labels(custom_text)
+    res_text = str(resolution or "").strip()
+    rgb = to_jpeg_rgb(im)
+    if not values and not custom and not res_text:
+        return rgb.copy()
+    width, height = rgb.size
+    font_size = max(12, min(56, min(width, height) // 12))
+    margin = max(2, min(width, height) // 60)
+    gap = max(2, margin // 2)
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
+    font = _watermark_font(font_size)
+    padding = max(3, font_size // 4)
+    for index, label in enumerate(values[:3]):
+        color = _WATERMARK_COLORS.get(label, (30, 100, 210, 190))
+        box = probe.textbbox((0, 0), label, font=font)
+        text_w = max(1, box[2] - box[0])
+        text_h = max(1, box[3] - box[1])
+        band = Image.new("RGBA", (text_w + 2 * padding, text_h + 2 * padding), color)
+        drawer = ImageDraw.Draw(band)
+        drawer.text((padding - box[0], padding - box[1]), label, font=font,
+                    fill=(255, 255, 255, 255))
+        rotated = band.rotate(45, expand=True, resample=_BICUBIC)
+        step = rotated.height + gap
+        x = width - rotated.width - margin - index * step
+        y = margin + index * step
+        x = max(0, min(x, max(0, width - rotated.width)))
+        y = max(0, min(y, max(0, height - rotated.height)))
+        layer.alpha_composite(rotated, (int(x), int(y)))
+    out = Image.alpha_composite(rgb.convert("RGBA"), layer).convert("RGB")
+    if custom:
+        out = apply_custom_watermark_badges(out, custom)
+    if res_text:
+        out = apply_resolution_badge(out, res_text)
+    return out
+
+
+def watermark_original_path(target, cache_root=None) -> Path:
+    """干净底图（无水印 Poster）的缓存路径：按目标绝对路径生成稳定 key。"""
+    root = (Path(cache_root) if cache_root else default_cache_dir()) / "watermark_original"
+    key = hashlib.sha1(os.path.normcase(os.path.abspath(str(target))).encode("utf-8")).hexdigest()
+    return root / (key + ".jpg")
+
+
+def save_poster_with_watermark(im: Image.Image, target, labels: Optional[Sequence[Any]] = None,
+                               *, cache_root=None, quality: int = 92,
+                               resolution: Optional[str] = None,
+                               custom_text: Optional[Any] = None) -> Path:
+    """最终 Poster 输出统一入口：先留干净底图，再按属性写带水印海报。
+
+    每次都从传入的干净图像重新绘制，不存在重复叠加；无属性时直接写原图。
+    ``resolution`` 为简短规格（如 1080P / 4K），传入时在右下角绘制角标；
+    ``custom_text`` 为手动裁切弹窗填写的任意自定义水印文字。
+    """
+    target = Path(target)
+    clean = to_jpeg_rgb(im)
+    save_jpeg(clean, watermark_original_path(target, cache_root), quality=quality)
+    save_jpeg(apply_poster_watermark(clean, labels, resolution=resolution,
+                                     custom_text=custom_text),
+              target, quality=quality)
+    return target
+
+
+def regenerate_unwatermarked_poster(target, cache_root=None) -> bool:
+    """从缓存的干净底图重新生成无水印 Poster（供人工恢复 / 重新生成）。"""
+    clean = watermark_original_path(target, cache_root)
+    image = load_image_file(clean)
+    if image is None:
+        return False
+    save_jpeg(image, target)
+    return True
+
+
 def make_thumbnail(im: Image.Image, max_width: int = 400) -> Image.Image:
     """旧接口：按最大宽度等比缩放（标题前缀模式继续使用）。"""
     w, h = im.size
@@ -195,6 +401,94 @@ def make_thumbnail(im: Image.Image, max_width: int = 400) -> Image.Image:
         return im.copy()
     ratio = max_width / float(w)
     return im.resize((max_width, max(1, int(round(h * ratio)))), _LANCZOS)
+
+
+POSTER_CROP_ASPECT = 2.0 / 3.0
+POSTER_CROP_MIN_SIDE = 150
+
+
+def crop_fanart_to_poster(im: Image.Image, anchor: str = "center",
+                          aspect: float = POSTER_CROP_ASPECT,
+                          min_side: int = POSTER_CROP_MIN_SIDE) -> Optional[Image.Image]:
+    """从横版 Fanart 裁出竖版 Poster（仅作无合格竖版海报时的兜底，不修改原图）。
+
+    - 仅接受横版输入（宽 > 高），以整幅高度为基准按 aspect（默认 2:3）裁切；
+    - anchor: center（居中）/ left（左对齐）/ right（右对齐）；
+    - 裁切后短边不足 min_side 时返回 None，不伪造低分辨率 Poster；
+    - 返回新的 RGB 图像，原 Fanart 对象与文件保持不变。
+    """
+    if im is None:
+        return None
+    rgb = to_jpeg_rgb(im)
+    width, height = rgb.size
+    if width <= 0 or height <= 0 or width <= height:
+        return None
+    try:
+        ratio = float(aspect)
+    except (TypeError, ValueError):
+        ratio = POSTER_CROP_ASPECT
+    if ratio <= 0:
+        ratio = POSTER_CROP_ASPECT
+    target_w = min(width, int(round(height * ratio)))
+    if target_w < int(min_side) or height < int(min_side):
+        return None
+    key = str(anchor or "center").strip().lower()
+    if key == "right":
+        left = width - target_w
+    elif key == "left":
+        left = 0
+    else:
+        left = (width - target_w) // 2
+    return rgb.crop((left, 0, left + target_w, height))
+
+
+def crop_poster_right(im: Image.Image, aspect: float = POSTER_CROP_ASPECT,
+                      min_side: int = POSTER_CROP_MIN_SIDE) -> Optional[Image.Image]:
+    """“自动裁切右边”开关的实现：仅当原图比目标海报比例更宽时，从右侧裁出目标比例。
+
+    - 原图已是竖版海报比例或更窄时原样返回副本，不主动改变比例；
+    - 裁切后短边不足 min_side 时返回 None（不伪造低分辨率 Poster）；
+    - 返回新 RGB 图像，传入的原图对象与磁盘文件保持不变。
+    """
+    if im is None:
+        return None
+    rgb = to_jpeg_rgb(im)
+    width, height = rgb.size
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        ratio = float(aspect)
+    except (TypeError, ValueError):
+        ratio = POSTER_CROP_ASPECT
+    if ratio <= 0:
+        ratio = POSTER_CROP_ASPECT
+    if width / float(height) <= ratio + 1e-6:
+        return rgb.copy()
+    target_w = min(width, int(round(height * ratio)))
+    if target_w < int(min_side) or height < int(min_side):
+        return None
+    return rgb.crop((width - target_w, 0, width, height))
+
+
+def crop_poster_by_box(im: Image.Image, box,
+                       min_side: int = POSTER_CROP_MIN_SIDE) -> Optional[Image.Image]:
+    """按归一化裁切框 (x0, y0, x1, y1) 从原图裁出最终 Poster（不改原图）。"""
+    from .poster_crops import normalize_box
+    norm = normalize_box(box or ())
+    if norm is None or im is None:
+        return None
+    rgb = to_jpeg_rgb(im)
+    width, height = rgb.size
+    if width <= 0 or height <= 0:
+        return None
+    x0, y0, x1, y1 = norm
+    left = max(0, int(round(x0 * width)))
+    top = max(0, int(round(y0 * height)))
+    right = min(width, max(left + 1, int(round(x1 * width))))
+    bottom = min(height, max(top + 1, int(round(y1 * height))))
+    if right - left < int(min_side) or bottom - top < int(min_side):
+        return None
+    return rgb.crop((left, top, right, bottom))
 
 
 def make_thumb(im: Image.Image, size=(400, 225)) -> Image.Image:

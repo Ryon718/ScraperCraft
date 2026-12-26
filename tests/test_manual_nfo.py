@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parent.parent
 if str(BASE) not in sys.path:
@@ -25,6 +26,7 @@ SAMPLE_FIELDS = {
     "original_title": "Original Title",
     "plot": "第一行简介\n第二行",
     "outline": "简短原简介",
+    "genres": "类别一,类别二",
     "tags": "标签一,标签二",
     "premiered": "2026-12-20",
     "runtime": "120分钟",
@@ -83,6 +85,7 @@ class ManualNfoFieldsTests(unittest.TestCase):
         self.assertEqual(meta.countries, ["日本", "中国大陆"])
         self.assertEqual(meta.actors, ["演员甲", "演员乙", "演员丙"])
         self.assertEqual(meta.directors, ["导演A", "导演B"])
+        self.assertEqual(meta.genres, ["类别一", "类别二"])
         self.assertEqual(meta.tags, ["标签一", "标签二"])
         self.assertEqual(meta.series, "系列X")
         self.assertEqual(meta.studio, "制作商Y")
@@ -118,6 +121,7 @@ class ManualNfoFieldsTests(unittest.TestCase):
         ):
             self.assertEqual(root.findtext(tag), expected, tag)
         self.assertEqual([e.text for e in root.findall("country")], ["日本", "中国大陆"])
+        self.assertEqual([e.text for e in root.findall("genre")], ["类别一", "类别二"])
         self.assertEqual([e.text for e in root.findall("director")], ["导演A", "导演B"])
         self.assertEqual([e.text for e in root.findall("tag")], ["标签一", "标签二"])
         self.assertEqual([a.findtext("name") for a in root.findall("actor")],
@@ -151,6 +155,9 @@ class ManualNfoWriteTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="mdc_manual_nfo_"))
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        patcher = mock.patch("scrapercraft.paths.data_dir", return_value=self.root / "appdata")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_write_new_nfo_and_roundtrip_prefill(self):
         path = self.root / "VLOG-12.nfo"
@@ -165,6 +172,8 @@ class ManualNfoWriteTests(unittest.TestCase):
         self.assertEqual(parsed["title"], "手动标题")
         self.assertEqual(parsed["plot"], "第一行简介\n第二行")
         self.assertEqual(parsed["outline"], "简短原简介")
+        self.assertEqual(parsed["genres"], ["类别一", "类别二"])
+        self.assertEqual(parsed["tags"], ["标签一", "标签二"])
         self.assertEqual(parsed["set"], "系列X")
         self.assertEqual(parsed["series"], "系列X")
         self.assertEqual(parsed["studio"], "制作商Y")
@@ -182,6 +191,8 @@ class ManualNfoWriteTests(unittest.TestCase):
         self.assertEqual(prefill["countries"], "日本,中国大陆")
         self.assertEqual(prefill["actors"], "演员甲,演员乙,演员丙")
         self.assertEqual(prefill["directors"], "导演A,导演B")
+        self.assertEqual(prefill["genres"], "类别一,类别二")
+        self.assertEqual(prefill["tags"], "标签一,标签二")
         self.assertEqual(prefill["runtime"], "120")
         self.assertEqual(prefill["rating"], "8.5")
         self.assertEqual(prefill["series"], "系列X")
@@ -215,8 +226,11 @@ class ManualNfoWriteTests(unittest.TestCase):
         fields["fanart_url"] = ""
         result = nfo.write_manual_nfo(path, fields, lockdata=False, backup=True)
         self.assertTrue(result["changed"])
-        backup = self.root / "movie.nfo.bak"
-        self.assertTrue(backup.is_file())
+        # 备份移到程序数据目录，不再在影片目录产生 .bak
+        self.assertFalse((self.root / "movie.nfo.bak").exists())
+        backups = list((self.root / "appdata" / "nfo_backups").glob("*.bak"))
+        self.assertEqual(len(backups), 1)
+        backup = backups[0]
         self.assertEqual(backup.read_bytes(), old_bytes)
         self.assertEqual(result["backup"], str(backup))
 
@@ -244,7 +258,7 @@ class ManualNfoWriteTests(unittest.TestCase):
 
         fields = dict(SAMPLE_FIELDS)
         fields.update({
-            "number": "VLOG-13", "outline": "", "series": "", "want_count": "",
+            "number": "VLOG-13", "outline": "", "genres": "", "series": "", "want_count": "",
             "trailer": "", "fanart_url": "", "poster_url": "", "rating": "", "runtime": "",
         })
         result = nfo.write_manual_nfo(path, fields, lockdata=True)
@@ -254,10 +268,12 @@ class ManualNfoWriteTests(unittest.TestCase):
         self.assertEqual(parsed2["uniqueids"],
                          [{"type": "manual", "id": "VLOG-13", "default": True}])
         root = nfo.build_nfo(result["meta"])
-        for tag in ("outline", "set", "want_count", "trailer", "fanart", "thumb", "rating", "runtime"):
+        for tag in ("outline", "genre", "set", "want_count", "trailer", "fanart", "thumb",
+                    "rating", "runtime"):
             self.assertIsNone(root.find(tag), tag)
-        # 原 NFO 备份仍在
-        self.assertTrue((self.root / "a.nfo.bak").is_file())
+        # 原 NFO 备份在程序数据目录，影片目录不留 .bak
+        self.assertFalse((self.root / "a.nfo.bak").exists())
+        self.assertTrue(list((self.root / "appdata" / "nfo_backups").glob("*.bak")))
 
     def test_invalid_input_does_not_write_file(self):
         path = self.root / "bad.nfo"
@@ -280,8 +296,11 @@ class ManualNfoWriteTests(unittest.TestCase):
         path.write_bytes(b"<movie><title>broken")
         result = nfo.write_manual_nfo(path, SAMPLE_FIELDS)
         self.assertTrue(result["changed"])
-        self.assertTrue((self.root / "broken.nfo.bak").is_file())
-        self.assertEqual((self.root / "broken.nfo.bak").read_bytes(), b"<movie><title>broken")
+        self.assertFalse((self.root / "broken.nfo.bak").exists())
+        backups = list((self.root / "appdata" / "nfo_backups").glob("broken_*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"<movie><title>broken")
+        self.assertEqual(result["backup"], str(backups[0]))
         parsed = nfo.parse_nfo(path)
         self.assertEqual(parsed["title"], "手动标题")
 
@@ -296,7 +315,8 @@ class ManualNfoWriteTests(unittest.TestCase):
         self.assertEqual(root.findtext("num"), "N-1")
         self.assertEqual(root.findtext("studio"), "制片厂")
         self.assertEqual(root.findtext("publisher"), "发行方")
-        self.assertEqual(root.findtext("outline"), "长" * 300)
+        # v1.1 Q4：自动模式不再机械复制 plot[:300]；只有显式 outline 才输出。
+        self.assertIsNone(root.findtext("outline"))
         # 自动刮削输出不新增远端图片标签，避免改变既有 NFO 行为
         self.assertIsNone(root.find("thumb"))
         self.assertIsNone(root.find("fanart"))

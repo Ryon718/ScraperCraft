@@ -708,15 +708,15 @@ class MadouQuProviderTests(unittest.TestCase):
             self.assertTrue(outcome.ok, outcome.detail)
             target_dir = Path(outcome.target_dir)
             self.assertEqual(outcome.actor, "情深叉喔")
-            self.assertEqual(outcome.movie_title, EXPECTED_TITLE)
+            self.assertEqual(outcome.movie_title, "tx6085 情深叉喔")
             files = sorted(p.name for p in target_dir.iterdir())
             self.assertEqual(
                 files,
-                sorted(["tx6085-sample.mkv", "movie.nfo", "poster.jpg",
+                sorted(["tx6085.mkv", "movie.nfo", "poster.jpg",
                         "fanart.jpg", "thumb.jpg"]),
             )
             self.assertFalse(video.exists(), "原视频应已移动")
-            self.assertEqual((target_dir / "tx6085-sample.mkv").read_bytes(),
+            self.assertEqual((target_dir / "tx6085.mkv").read_bytes(),
                              b"video-bytes-for-organizer")
 
             poster_bytes = (target_dir / "poster.jpg").read_bytes()

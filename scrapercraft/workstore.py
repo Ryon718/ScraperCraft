@@ -115,6 +115,11 @@ def load_work(store: Any, work_id: str) -> Optional[Work]:
         updated_at=row["updated_at"] or "",
     )
     try:
+        report = _jloads(row["merge_report_json"], {})
+        work.merge_report = report if isinstance(report, dict) else {}
+    except (IndexError, KeyError, TypeError):
+        pass
+    try:
         work.aliases = [str(r["alias"]) for r in store.query(
             "SELECT alias FROM work_aliases WHERE work_id=? ORDER BY alias", (wid,))]
         for r in store.query(
@@ -158,14 +163,15 @@ def save_work(store: Any, work: Work) -> str:
         _jdump(list(work.actors or [])), _jdump(list(work.directors or [])),
         _jdump(list(work.genres or [])), _jdump(list(work.countries or [])),
         _jdump(list(work.languages or [])), _jdump(list(work.tags or [])),
-        work.created_at, work.updated_at,
+        _jdump(work.merge_report or {}), work.created_at, work.updated_at,
     )
     with store._connect() as conn:  # noqa: SLF001 - 同一 TaskStore 事务连接
         conn.execute(
             "INSERT INTO works (work_id, number, title, original_title, kind, year, release_date, "
             "runtime, rating, plot, studio, publisher, series, actors_json, directors_json, "
-            "genres_json, countries_json, languages_json, tags_json, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "genres_json, countries_json, languages_json, tags_json, merge_report_json, "
+            "created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(work_id) DO UPDATE SET number=excluded.number, title=excluded.title, "
             "original_title=excluded.original_title, kind=excluded.kind, year=excluded.year, "
             "release_date=excluded.release_date, runtime=excluded.runtime, rating=excluded.rating, "
@@ -173,7 +179,8 @@ def save_work(store: Any, work: Work) -> str:
             "series=excluded.series, actors_json=excluded.actors_json, "
             "directors_json=excluded.directors_json, genres_json=excluded.genres_json, "
             "countries_json=excluded.countries_json, languages_json=excluded.languages_json, "
-            "tags_json=excluded.tags_json, updated_at=excluded.updated_at",
+            "tags_json=excluded.tags_json, merge_report_json=excluded.merge_report_json, "
+            "updated_at=excluded.updated_at",
             payload,
         )
         conn.execute("DELETE FROM work_aliases WHERE work_id=?", (wid,))
@@ -354,8 +361,12 @@ def register_media_file(store: Any, work_id: Optional[str], media_path: str,
 
 def persist_success(store: Any, meta: Metadata, *, task_id: Optional[int] = None,
                     media_path: str = "", merged: Any = None,
-                    work_id: Optional[str] = None) -> Optional[str]:
-    """整理成功后保存 Work（含来源/覆盖）+ 媒体文件 + 回填 task.work_id。"""
+                    work_id: Optional[str] = None,
+                    raw_meta: Optional[Metadata] = None) -> Optional[str]:
+    """整理成功后保存 Work（含来源/覆盖/合并报告）+ 媒体文件 + 回填 task.work_id。
+
+    raw_meta：单源路径清洗前的 Provider 原始 Metadata，用于 field_sources 保留原值。
+    """
     try:
         wid = work_id or find_work_by_meta(store, meta)
         existing = load_work(store, wid) if wid else None
@@ -386,6 +397,14 @@ def persist_success(store: Any, meta: Metadata, *, task_id: Optional[int] = None
                 ))
             if grouped:
                 work.field_sources = grouped
+        elif raw_meta is not None:
+            # 单源路径：清洗后的值写 Work，field_sources 保留 Provider 原始值与来源
+            raw_work = work_from_metadata(raw_meta, work_id=wid or None)
+            work.field_sources = raw_work.field_sources
+        if merged is not None:
+            report = getattr(merged, "merge_report", None)
+            if isinstance(report, dict) and report:
+                work.merge_report = copy.deepcopy(report)
         wid = save_work(store, work)
         if media_path:
             register_media_file(store, wid, media_path, task_id)

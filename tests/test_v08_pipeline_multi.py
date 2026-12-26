@@ -186,14 +186,14 @@ class MultiAutoMergeTests(MultiPipelineBase):
         self.assertEqual(task["work_id"], wid)
         target_video = Path(task["output_path"])
         self.assertTrue(target_video.is_file())
-        self.assertEqual(target_video.name, "测试影片.mkv", "原视频文件名不变")
+        self.assertEqual(target_video.name, "T-100.mkv", "整理时按番号重命名并去掉原文件名前缀")
         media = self.store.query("SELECT * FROM media_files WHERE work_id=?", (wid,))
         self.assertEqual(len(media), 1)
         self.assertEqual(Path(media[0]["path"]), target_video)
         self.assertEqual(media[0]["status"], "active")
         # 真实输出目录结构与固定资源名（Emby 约定）
         target_dir = target_video.parent
-        self.assertEqual(target_dir.name, "测试影片")
+        self.assertEqual(target_dir.name, "T-100 演员甲")
         self.assertEqual(target_dir.parent.name, "演员甲")
         for asset in ("movie.nfo", "poster.jpg", "fanart.jpg", "thumb.jpg"):
             self.assertTrue((target_dir / asset).is_file(), asset)

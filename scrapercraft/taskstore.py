@@ -13,7 +13,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 from .database import (
     backup_database,
@@ -170,6 +170,15 @@ class TaskStore:
                         "file_size", "file_mtime", "moved", "attempts"
                     ) else "REAL NOT NULL DEFAULT 0" if col == "file_mtime" else "INTEGER NOT NULL DEFAULT 0"
                     conn.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, default))
+            # 增量功能兼容补齐：影片属性表（CREATE IF NOT EXISTS，旧库可直接打开，
+            # 不升级 schema 版本、不改动任何既有表/数据）。
+            from .video_attributes import VIDEO_ATTRIBUTES_DDL, VIDEO_ATTRIBUTES_INDEX
+            conn.execute(VIDEO_ATTRIBUTES_DDL)
+            conn.execute(VIDEO_ATTRIBUTES_INDEX)
+            # 幂等补列：合并仲裁报告（不改 schema_version，旧库可直接打开）
+            works_cols = {row["name"] for row in conn.execute("PRAGMA table_info(works)")}
+            if works_cols and "merge_report_json" not in works_cols:
+                conn.execute("ALTER TABLE works ADD COLUMN merge_report_json TEXT NOT NULL DEFAULT ''")
 
     # ------------------------------------------------------------------ 迁移 / 备份
     def schema_version(self) -> int:
@@ -250,6 +259,42 @@ class TaskStore:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM tasks")
             return int(cur.rowcount or 0)
+
+    def clear_failures(self, task_ids: Optional[Sequence[int]] = None) -> int:
+        """清除失败 / 未匹配 / 待确认任务记录（仅删除 tasks 表记录，不删除媒体文件或其它表数据）。
+
+        task_ids 为 None 时清除全部失败状态任务；传入列表时只清除其中仍处于失败状态的任务，
+        已完成 / 跳过 / 处理中的任务即使 id 在列表中也不会被删除。清除后这些记录不再出现在
+        任务中心与批量刮削任务列表（列表均读取 tasks 表）。
+        """
+        with self._connect() as conn:
+            if task_ids is None:
+                cur = conn.execute(
+                    "DELETE FROM tasks WHERE status IN (?,?,?)", list(FAILURE_STATUSES))
+                return int(cur.rowcount or 0)
+            ids: List[int] = []
+            seen = set()
+            for item in task_ids:
+                try:
+                    value = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if value not in seen:
+                    seen.add(value)
+                    ids.append(value)
+            if not ids:
+                return 0
+            removed = 0
+            # 分块删除，避免 SQLite 单条语句变量数量上限
+            for start in range(0, len(ids), 400):
+                chunk = ids[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    "DELETE FROM tasks WHERE status IN (?,?,?) AND id IN (%s)" % marks,
+                    list(FAILURE_STATUSES) + chunk,
+                )
+                removed += int(cur.rowcount or 0)
+            return removed
 
     def reset_for_processing(self, task_id: int, provider: str, code: str, query: str,
                              size: int, mtime: float) -> None:

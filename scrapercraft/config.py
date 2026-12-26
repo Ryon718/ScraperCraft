@@ -19,9 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from . import nfo_filters as nfo_filter_rules
+from . import poster_watermarks as wm_rules
+
 APP_NAME = "ScraperCraft"
 APP_DISPLAY_NAME = "刮削工坊"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 DEFAULT_PROVIDER = "douban"
 DEFAULT_INTERVAL = 1.2   # 两次请求之间的最小间隔（秒）
@@ -115,6 +118,39 @@ class LibrarySettings:
     skip_if_nfo: bool = True
     # 写入 NFO 时附带 <lockdata>true</lockdata>，避免 Emby 用在线元数据覆盖本地抓取结果。
     lock_nfo: bool = True
+    # NFO 内容过滤：开启后 NFO 不写入导演 / 男演员（默认关闭；男演员只依据数据源性别信息与补充名单判断）。
+    nfo_filter_directors: bool = False
+    nfo_filter_male_actors: bool = False
+    nfo_filter_male_names: List[str] = field(default_factory=list)
+    # 自动裁切右边：开启后从数据源原始海报右侧按 2:3 裁切生成 Poster；
+    # 关闭时保留原始海报，不主动改变比例、不裁切。手工裁切区域优先级更高。
+    poster_auto_crop_right: bool = False
+    # Poster 关键词水印：三组可自定义关键词（叠加兼容现有文件名标记 / 同名字幕识别）。
+    poster_watermark_ltx_keywords: List[str] = field(
+        default_factory=lambda: list(wm_rules.DEFAULT_LTX_KEYWORDS))
+    poster_watermark_crack_keywords: List[str] = field(
+        default_factory=lambda: list(wm_rules.DEFAULT_CRACK_KEYWORDS))
+    poster_watermark_subtitle_keywords: List[str] = field(
+        default_factory=lambda: list(wm_rules.DEFAULT_SUBTITLE_KEYWORDS))
+    # 右下角分辨率水印开关（简短规格：4K / 1080P / 720P / 480P；默认关闭）。
+    poster_watermark_resolution: bool = False
+    # 整理时按番号重命名视频：去掉番号前的前缀（如 www.xxx.com@），番号后按水印标签追加 -U / -C / -LTX；默认开启。
+    organizer_rename_by_number: bool = True
+    # 整理成功后清理源目录中匹配关键词的杂项文件（移入 data\auto_deleted 可恢复；默认关闭，关键词为空不生效）。
+    source_cleanup_enabled: bool = False
+    source_cleanup_keywords: List[str] = field(default_factory=list)
+    # 同时清理匹配关键词的视频文件（默认关闭）：开启后视频也进入关键词清理范围；
+    # 当前整理影片、其同名字幕与同批次其他待整理影片始终保护，字幕/NFO/海报资源始终跳过。
+    source_cleanup_include_videos: bool = False
+
+    @property
+    def poster_crop_from_fanart(self) -> bool:
+        """旧字段兼容别名：语义已统一为“自动裁切右边”。"""
+        return bool(self.poster_auto_crop_right)
+
+    @poster_crop_from_fanart.setter
+    def poster_crop_from_fanart(self, value: bool) -> None:
+        self.poster_auto_crop_right = bool(value)
 
     def normalized(self) -> "LibrarySettings":
         return LibrarySettings(
@@ -124,6 +160,18 @@ class LibrarySettings:
             recursive=bool(self.recursive),
             skip_if_nfo=bool(self.skip_if_nfo),
             lock_nfo=bool(self.lock_nfo),
+            nfo_filter_directors=bool(self.nfo_filter_directors),
+            nfo_filter_male_actors=bool(self.nfo_filter_male_actors),
+            nfo_filter_male_names=nfo_filter_rules.parse_male_names(self.nfo_filter_male_names),
+            poster_auto_crop_right=bool(self.poster_auto_crop_right),
+            poster_watermark_ltx_keywords=wm_rules.parse_keywords(self.poster_watermark_ltx_keywords),
+            poster_watermark_crack_keywords=wm_rules.parse_keywords(self.poster_watermark_crack_keywords),
+            poster_watermark_subtitle_keywords=wm_rules.parse_keywords(self.poster_watermark_subtitle_keywords),
+            poster_watermark_resolution=bool(self.poster_watermark_resolution),
+            organizer_rename_by_number=bool(self.organizer_rename_by_number),
+            source_cleanup_enabled=bool(self.source_cleanup_enabled),
+            source_cleanup_keywords=wm_rules.parse_keywords(self.source_cleanup_keywords),
+            source_cleanup_include_videos=bool(self.source_cleanup_include_videos),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -134,6 +182,19 @@ class LibrarySettings:
             "recursive": bool(self.recursive),
             "skip_if_nfo": bool(self.skip_if_nfo),
             "lock_nfo": bool(self.lock_nfo),
+            "nfo_filter_directors": bool(self.nfo_filter_directors),
+            "nfo_filter_male_actors": bool(self.nfo_filter_male_actors),
+            "nfo_filter_male_names": list(self.nfo_filter_male_names),
+            "poster_auto_crop_right": bool(self.poster_auto_crop_right),
+            "poster_crop_from_fanart": bool(self.poster_auto_crop_right),
+            "poster_watermark_ltx_keywords": list(self.poster_watermark_ltx_keywords),
+            "poster_watermark_crack_keywords": list(self.poster_watermark_crack_keywords),
+            "poster_watermark_subtitle_keywords": list(self.poster_watermark_subtitle_keywords),
+            "poster_watermark_resolution": bool(self.poster_watermark_resolution),
+            "organizer_rename_by_number": bool(self.organizer_rename_by_number),
+            "source_cleanup_enabled": bool(self.source_cleanup_enabled),
+            "source_cleanup_keywords": list(self.source_cleanup_keywords),
+            "source_cleanup_include_videos": bool(self.source_cleanup_include_videos),
         }
 
     @classmethod
@@ -151,6 +212,35 @@ class LibrarySettings:
             lib.skip_if_nfo = data["skip_if_nfo"]
         if isinstance(data.get("lock_nfo"), bool):
             lib.lock_nfo = data["lock_nfo"]
+        if isinstance(data.get("nfo_filter_directors"), bool):
+            lib.nfo_filter_directors = data["nfo_filter_directors"]
+        if isinstance(data.get("nfo_filter_male_actors"), bool):
+            lib.nfo_filter_male_actors = data["nfo_filter_male_actors"]
+        if "nfo_filter_male_names" in data:
+            lib.nfo_filter_male_names = nfo_filter_rules.parse_male_names(
+                data.get("nfo_filter_male_names"))
+        # 新字段默认关闭；仅认新字段，避免旧配置中历史开启值违背“默认不裁切”。
+        if isinstance(data.get("poster_auto_crop_right"), bool):
+            lib.poster_auto_crop_right = data["poster_auto_crop_right"]
+        # 水印字段：缺省沿用默认预设，显式传入空列表/空字符串表示清空该组关键词。
+        for field_name, key in (
+            ("poster_watermark_ltx_keywords", "poster_watermark_ltx_keywords"),
+            ("poster_watermark_crack_keywords", "poster_watermark_crack_keywords"),
+            ("poster_watermark_subtitle_keywords", "poster_watermark_subtitle_keywords"),
+        ):
+            if key in data:
+                setattr(lib, field_name, wm_rules.parse_keywords(data.get(key)))
+        if isinstance(data.get("poster_watermark_resolution"), bool):
+            lib.poster_watermark_resolution = data["poster_watermark_resolution"]
+        if isinstance(data.get("organizer_rename_by_number"), bool):
+            lib.organizer_rename_by_number = data["organizer_rename_by_number"]
+        if isinstance(data.get("source_cleanup_enabled"), bool):
+            lib.source_cleanup_enabled = data["source_cleanup_enabled"]
+        if "source_cleanup_keywords" in data:
+            lib.source_cleanup_keywords = wm_rules.parse_keywords(data.get("source_cleanup_keywords"))
+        # 新字段默认关闭：旧配置缺少该字段时保持“视频不参与关键词清理”。
+        if isinstance(data.get("source_cleanup_include_videos"), bool):
+            lib.source_cleanup_include_videos = data["source_cleanup_include_videos"]
         return lib.normalized()
 
 
@@ -205,6 +295,8 @@ class MultiSourceSettings:
     auto_threshold: float = 90.0                         # 自动确认阈值（>= 且无冲突）
     confirm_threshold: float = 70.0                      # 人工确认阈值（70-89 人工确认；<70 不自动匹配）
     weights: Dict[str, float] = field(default_factory=lambda: dict(DEFAULT_MATCH_WEIGHTS))
+    # 字段级 Provider 优先级：{field: [provider, ...]}；为空时使用内置官方源优先规则。
+    field_priorities: Dict[str, List[str]] = field(default_factory=dict)
 
     def normalized(self) -> "MultiSourceSettings":
         providers: List[str] = []
@@ -246,6 +338,18 @@ class MultiSourceSettings:
             if value < 0:
                 value = 0.0
             weights[key] = value
+        field_priorities: Dict[str, List[str]] = {}
+        raw_fields = self.field_priorities if isinstance(self.field_priorities, dict) else {}
+        for key, items in raw_fields.items():
+            name = str(key or "").strip()
+            seq: List[str] = []
+            if name and isinstance(items, (list, tuple)):
+                for value in items:
+                    provider = str(value or "").strip()
+                    if provider and provider not in seq:
+                        seq.append(provider)
+            if name and seq:
+                field_priorities[name] = seq
         return MultiSourceSettings(
             enabled=bool(self.enabled),
             providers=providers,
@@ -255,6 +359,7 @@ class MultiSourceSettings:
             auto_threshold=auto_threshold,
             confirm_threshold=confirm_threshold,
             weights=weights,
+            field_priorities=field_priorities,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -268,6 +373,7 @@ class MultiSourceSettings:
             "auto_threshold": float(norm.auto_threshold),
             "confirm_threshold": float(norm.confirm_threshold),
             "weights": {str(k): float(v) for k, v in norm.weights.items()},
+            "field_priorities": {str(k): list(v) for k, v in norm.field_priorities.items()},
         }
 
     @classmethod
@@ -285,6 +391,11 @@ class MultiSourceSettings:
                 setattr(cfg, name, data[name])
         if isinstance(data.get("weights"), dict):
             cfg.weights = dict(data["weights"])
+        if isinstance(data.get("field_priorities"), dict):
+            cfg.field_priorities = {
+                str(k): list(v) if isinstance(v, (list, tuple)) else []
+                for k, v in data["field_priorities"].items()
+            }
         return cfg.normalized()
 
 
@@ -365,6 +476,132 @@ def _clean_aliases(value: Any) -> Dict[str, str]:
     return out
 
 
+DEFAULT_TRANSLATION_PROMPT = (
+    "你是专业的影视元数据译者，请把下面的文本翻译为{lang}。\n"
+    "要求：\n"
+    "1. 译文忠实、自然、通顺，完整保留原文信息与语气，不增删、不总结、不解释。\n"
+    "2. 使用简体中文表达，不要照抄日文原文；人名、番号、厂牌名保留原文或通用译名，不生造音译。\n"
+    "3. 保留原有段落与换行；片名简洁自然。\n"
+    "4. 只输出译文，不要引号、代码块、前后缀或说明。\n"
+    "{content}"
+)
+# 旧版默认提示词（旧配置中若仍是这些默认值则自动迁移到新模板）
+LEGACY_TRANSLATION_PROMPTS = (
+    "自动识别原文语言，将以下内容翻译为{lang}。只输出最终翻译结果。\n{content}",
+    "自动识别原文语言，将以下内容翻译为中文。只输出最终翻译结果。\n{content}",
+    # 旧 JSON 字段映射提示词：小模型易把键值对调/漏翻，已改为逐字段纯文本翻译
+    "你是专业的影视元数据译者，请把下面 JSON 中各字段翻译为中文。\n"
+    "要求：\n"
+    "1. 译文自然通顺、符合目标语言表达习惯，完整保留原文信息与语气，不增删、不总结、不解释。\n"
+    "2. plot 保留原有段落与换行；title 简洁自然，保留番号与专有名词。\n"
+    "3. 人名、番号、厂牌名保留原文或通用译名，不生造音译。\n"
+    "4. 只输出 JSON 对象，键名与输入完全一致，不要代码块、前后缀或说明。\n"
+    "{content}",
+)
+TRANSLATION_FIELDS = ("title", "plot", "genre", "tag", "series")
+# 本地 JAV & Movie Translator 服务默认地址（API Key 只从 config.json / 设置页读取）
+DEFAULT_TRANSLATOR_API_URL = "http://192.168.3.101:8088"
+TRANSLATION_SCOPES = ("title_overview", "title")
+
+
+@dataclass
+class TranslationSettings:
+    """元数据展示字段翻译设置（默认关闭；不影响演员名、番号与文件名）。"""
+
+    enabled: bool = False
+    engine: str = "local"                    # "local"（NLLB）| "llm"（OpenAI 兼容）| "api"（本地翻译 API）
+    target_language: str = "zh-CN"
+    fields: List[str] = field(default_factory=lambda: ["title", "plot", "genre"])
+    prompt: str = DEFAULT_TRANSLATION_PROMPT
+    api_url: str = ""                         # LLM 接口地址；engine=api 时默认 DEFAULT_TRANSLATOR_API_URL
+    api_key: str = ""                         # LLM/本地翻译 API 的 Key；仅持久化到本机配置，不写日志
+    model: str = ""
+    model_dir: str = ""
+    cache_enabled: bool = True
+    # 本地翻译 API 专用选项
+    source_language: str = "auto"            # auto（自动识别）/ ja / en
+    translate_jav: bool = True               # 日本 JAV 翻译开关
+    translate_western: bool = True           # 欧美成人影片翻译开关
+    scope: str = "title_overview"            # "title_overview"（标题和简介）| "title"（仅标题）
+    force_retranslate: bool = False          # 强制重新翻译（绕过本地与服务端缓存）
+    timeout: float = 120.0                   # API 超时（秒），范围 5–600
+
+    def normalized(self) -> "TranslationSettings":
+        engine = str(self.engine or "").strip().lower()
+        if engine not in ("local", "llm", "api"):
+            engine = "local"
+        fields = [str(f or "").strip().lower() for f in (self.fields or [])]
+        fields = [f for f in TRANSLATION_FIELDS if f in fields]
+        if not fields:
+            fields = ["title"]
+        prompt = str(self.prompt or "").strip()
+        # 旧版 JSON 字段映射提示词的 {lang} 可能已被保存为具体语言（如“中文”），按特征一并迁移
+        if (not prompt or prompt in {item.strip() for item in LEGACY_TRANSLATION_PROMPTS}
+                or "只输出 JSON 对象，键名与输入完全一致" in prompt):
+            prompt = DEFAULT_TRANSLATION_PROMPT
+        api_url = str(self.api_url or "").strip()
+        if engine == "api" and not api_url:
+            api_url = DEFAULT_TRANSLATOR_API_URL
+        if api_url and engine == "api":
+            api_url = api_url.rstrip("/")
+        scope = str(self.scope or "").strip().lower()
+        if scope not in TRANSLATION_SCOPES:
+            scope = "title_overview"
+        source_language = str(self.source_language or "auto").strip() or "auto"
+        try:
+            timeout = float(self.timeout)
+        except (TypeError, ValueError):
+            timeout = 120.0
+        if timeout < 5:
+            timeout = 5.0
+        elif timeout > 600:
+            timeout = 600.0
+        return TranslationSettings(
+            enabled=bool(self.enabled), engine=engine,
+            target_language=str(self.target_language or "zh-CN").strip() or "zh-CN",
+            fields=fields,
+            prompt=prompt,
+            api_url=api_url,
+            api_key=str(self.api_key or "").strip(),
+            model=str(self.model or "").strip(),
+            model_dir=str(self.model_dir or "").strip(),
+            cache_enabled=bool(self.cache_enabled),
+            source_language=source_language,
+            translate_jav=bool(self.translate_jav),
+            translate_western=bool(self.translate_western),
+            scope=scope,
+            force_retranslate=bool(self.force_retranslate),
+            timeout=timeout,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self.normalized())
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "TranslationSettings":
+        cfg = cls()
+        if not isinstance(data, dict):
+            return cfg.normalized()
+        for key in ("enabled", "cache_enabled", "translate_jav", "translate_western", "force_retranslate"):
+            if isinstance(data.get(key), bool):
+                setattr(cfg, key, data[key])
+        for key in ("engine", "target_language", "prompt", "api_url", "api_key", "model", "model_dir",
+                    "source_language", "scope"):
+            if isinstance(data.get(key), str):
+                setattr(cfg, key, data[key])
+        raw_timeout = data.get("timeout")
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+            cfg.timeout = float(raw_timeout)
+        elif isinstance(raw_timeout, str):
+            try:
+                cfg.timeout = float(raw_timeout.strip())
+            except ValueError:
+                pass
+        if isinstance(data.get("fields"), (list, tuple)):
+            cfg.fields = [str(f) for f in data["fields"]]
+        return cfg.normalized()
+
+
 @dataclass
 class AppConfig:
     """持久化配置：当前数据源、网络设置、资料库设置、缓存设置、各 Provider 参数、演员别名映射。"""
@@ -379,6 +616,8 @@ class AppConfig:
     multi: MultiSourceSettings = field(default_factory=MultiSourceSettings)
     backup: BackupSettings = field(default_factory=BackupSettings)
     emby: EmbySettings = field(default_factory=EmbySettings)
+    # v1.1 追加（旧 config.json 缺失时使用默认值，不改变旧行为）
+    translation: TranslationSettings = field(default_factory=TranslationSettings)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -391,6 +630,7 @@ class AppConfig:
             "multi": self.multi.to_dict(),
             "backup": self.backup.to_dict(),
             "emby": self.emby.to_dict(),
+            "translation": self.translation.to_dict(),
         }
 
     @classmethod
@@ -413,6 +653,7 @@ class AppConfig:
         cfg.multi = MultiSourceSettings.from_dict(data.get("multi"))
         cfg.backup = BackupSettings.from_dict(data.get("backup"))
         cfg.emby = EmbySettings.from_dict(data.get("emby"))
+        cfg.translation = TranslationSettings.from_dict(data.get("translation"))
         return cfg
 
     @classmethod

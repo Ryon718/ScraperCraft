@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tkinter 图形界面 v1.0.0。
+"""Tkinter 图形界面 v1.1.0。
 
 页签：工作台 / 批量刮削 / 演员管理 / 失败任务 / 手动搜索 / 数据源管理 / 设置。
 功能：自动扫描整理（第一主演目录 + 独立影片目录 + 安全移动）、人工确认、失败任务补刮
@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 from datetime import datetime
@@ -24,7 +27,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import ImageTk
 
-from . import pipeline
+from . import nfo_filters, pipeline, poster_crops, poster_watermarks, ui_theme, workstore
+from .browser_cookies import load_browser_cookies
 from .cache import ResultCache, wrap_provider
 from .config import (
     APP_DISPLAY_NAME,
@@ -34,6 +38,7 @@ from .config import (
     DEFAULT_MATCH_WEIGHTS,
     DEFAULT_PROVIDER,
     DEFAULT_TIMEOUT,
+    DEFAULT_TRANSLATOR_API_URL,
     AppConfig,
     CacheSettings,
     ConfigProfiles,
@@ -41,11 +46,22 @@ from .config import (
     LibrarySettings,
     MultiSourceSettings,
     NetworkSettings,
+    TRANSLATION_FIELDS,
+    TranslationSettings,
 )
 from .engine import existing_assets, fetch_meta, plan_outputs, write_assets
 from .errors import UnsupportedUrlError
-from .images import decode_image
+from .images import (
+    apply_poster_watermark,
+    crop_poster_by_box,
+    decode_image,
+    load_image_file,
+    save_jpeg,
+    save_poster_with_watermark,
+    watermark_original_path,
+)
 from .models import SearchResult
+from .poster_crop_dialog import PosterCropDialog
 from .nfo import (
     build_nfo_bytes,
     manual_fields_from_metadata,
@@ -89,6 +105,19 @@ from .taskstore import (
 
 LOG_DIR = logs_dir()
 
+# 支持“从浏览器读取 Cookie”的数据源 -> 目标 Cookie 域名
+BROWSER_COOKIE_DOMAINS = {
+    "javlibrary": "javlibrary.com",
+}
+TR_ENGINE_LOCAL = "本地离线小模型（NLLB-600M）"
+TR_ENGINE_LLM = "LLM 翻译"
+TR_ENGINE_API = "本地翻译 API"
+TR_SOURCE_LANG_OPTIONS = (("自动识别 (auto)", "auto"), ("日语 (ja)", "ja"), ("英语 (en)", "en"))
+TR_SCOPE_OPTIONS = (("标题和简介", "title_overview"), ("仅翻译标题", "title"))
+TR_FIELD_LABELS = {
+    "title": "标题", "plot": "简介", "genre": "类别", "tag": "标签", "series": "系列",
+}
+
 
 def open_in_explorer(path) -> None:
     """在资源管理器中定位文件 / 打开目录。"""
@@ -111,6 +140,20 @@ def open_in_explorer(path) -> None:
                 webbrowser.open(p.as_uri())
     except Exception as exc:  # noqa: BLE001
         messagebox.showwarning("提示", "无法打开：%s" % exc)
+
+
+def task_explorer_target(task: Dict[str, Any]) -> Optional[Path]:
+    """“打开文件所在目录”的定位目标：已整理任务优先目标文件，未整理回退源视频。"""
+    for raw in (task.get("output_path") or "", task.get("video_path") or ""):
+        raw = str(raw).strip()
+        if not raw:
+            continue
+        path = Path(raw)
+        if path.exists():
+            return path
+        if path.parent.exists():
+            return path.parent
+    return None
 
 
 def fmt_size(size) -> str:
@@ -235,7 +278,7 @@ class DirConflictDialog(tk.Toplevel):
             text=(
                 "请选择处理方式：\n"
                 "· 覆盖已有目录：先把旧目录改名为备份，新影片整理成功后再删除备份；失败会自动恢复旧目录。\n"
-                "· 移到新目录：保留旧目录，新影片放到同一演员下的新影片目录（片名 (2)）。\n"
+                "· 移到新目录：保留旧目录，新影片放到同一演员下的新影片目录（番号 演员名 (2)）。\n"
                 "· 跳过此影片：不移动、不覆盖，源文件保留在原位置，任务记为已跳过。\n"
                 "· 暂不处理：保留为失败任务（目标目录重名冲突），之后可在失败任务页重试。"
             ),
@@ -246,7 +289,7 @@ class DirConflictDialog(tk.Toplevel):
         btns.pack(fill="x", pady=(10, 0))
         ttk.Button(btns, text="覆盖已有目录（先备份）", command=lambda: self._done("overwrite")).pack(side="left")
         ttk.Button(
-            btns, text="移到新目录：%s" % (info.get("suggested_title") or "片名 (2)"),
+            btns, text="移到新目录：%s" % (info.get("suggested_title") or "番号 演员名 (2)"),
             command=lambda: self._done("suffix"),
         ).pack(side="left", padx=(6, 0))
         ttk.Button(btns, text="跳过此影片（保留源文件）", command=lambda: self._done("skip")).pack(side="left", padx=(6, 0))
@@ -389,6 +432,10 @@ class RetryDialog(tk.Toplevel):
         self._url_sid = ""
         self._url_provider_key = ""
         self._preview_photo = None
+        self._preview_source_image = None
+        self._preview_source_url = ""
+        self._last_wrap_inner = -1
+        self._last_right_wrap = -1
 
         self._provider_choices = provider_choices()
         self._display_to_key = {name: key for key, name in self._provider_choices}
@@ -400,8 +447,6 @@ class RetryDialog(tk.Toplevel):
             default_key = self._provider_choices[0][0]
 
         self.title("失败任务补刮 - %s" % Path(self.task["video_path"]).name)
-        self.geometry("1000x700")
-        self.minsize(920, 640)
         self.transient(app)
 
         self.var_provider = tk.StringVar(value=self._key_to_display.get(default_key, default_key))
@@ -412,6 +457,7 @@ class RetryDialog(tk.Toplevel):
         self.var_status = tk.StringVar(value="就绪")
 
         self._build_ui()
+        self._apply_initial_geometry()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
         if self.task.get("video_path") and not Path(self.task["video_path"]).exists():
@@ -422,6 +468,37 @@ class RetryDialog(tk.Toplevel):
             except tk.TclError:
                 pass
         app._dialogs.append(self)
+
+    def _apply_initial_geometry(self) -> None:
+        """按屏幕可用区域与内容需求设置初始大小并居中，避免窗口化时裁掉底部按钮。"""
+        try:
+            self.update_idletasks()
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            req_w = max(self.winfo_reqwidth(), 960)
+            width = min(max(req_w + 16, 980), max(900, sw - 80))
+            height = min(900, max(620, sh - 130))
+            x = max(0, (sw - width) // 2)
+            y = max(0, (sh - height) // 2 - 20)
+            self.geometry("%dx%d+%d+%d" % (width, height, x, y))
+            self.minsize(min(900, width), min(560, height))
+        except tk.TclError:
+            self.geometry("1000x880")
+            self.minsize(900, 560)
+
+    def _on_dialog_configure(self, event) -> None:
+        """窗口宽度变化时同步顶部说明文字换行宽度，防止窗口化后右侧文字被裁。"""
+        if event.widget is not self:
+            return
+        try:
+            inner = max(300, int(event.width) - 40)
+            if inner == self._last_wrap_inner:
+                return
+            self._last_wrap_inner = inner
+            for label in (getattr(self, "lbl_task_info", None), getattr(self, "lbl_url_tip", None)):
+                if label is not None:
+                    label.configure(wraplength=inner)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -443,7 +520,8 @@ class RetryDialog(tk.Toplevel):
                 t.get("error_detail") or "（无）",
             )
         )
-        ttk.Label(info, text=text, justify="left", wraplength=940).pack(anchor="w", fill="x")
+        self.lbl_task_info = ttk.Label(info, text=text, justify="left", wraplength=940)
+        self.lbl_task_info.pack(anchor="w", fill="x")
 
         source_row = ttk.Frame(root)
         source_row.pack(fill="x", pady=(8, 2))
@@ -479,20 +557,27 @@ class RetryDialog(tk.Toplevel):
         self.ent_url.bind("<Return>", lambda _e: self.do_url_preview())
         self.btn_url = ttk.Button(url_row, text="解析网址", command=self.do_url_preview)
         self.btn_url.pack(side="left")
-        ttk.Label(
+        self.lbl_url_tip = ttk.Label(
             root,
             text="按网址刮削：仅支持当前数据源可直接解析的影片详情页链接（豆瓣示例：https://movie.douban.com/subject/35267208/）；不支持的网址会明确提示，不会伪造成功。",
             foreground="#666",
             wraplength=960,
             justify="left",
-        ).pack(anchor="w", pady=(0, 6))
+        )
+        self.lbl_url_tip.pack(anchor="w", pady=(0, 6))
 
         body = ttk.PanedWindow(root, orient="horizontal")
         body.pack(fill="both", expand=True)
         left = ttk.LabelFrame(body, text="候选结果（人工选择）", padding=4)
-        right = ttk.LabelFrame(body, text="影片信息与封面", padding=6)
+        right_panel = ttk.LabelFrame(body, text="影片信息与封面", padding=6)
         body.add(left, weight=5)
-        body.add(right, weight=4)
+        body.add(right_panel, weight=4)
+        # 右侧信息与操作区可垂直滚动：窗口高度不足时仍可滚动到“确认刮削并整理”等底部按钮
+        right_wrap = ttk.Frame(right_panel)
+        right_wrap.pack(fill="both", expand=True)
+        self.right_scroller = ui_theme.ScrollableFrame(right_wrap, bg=ui_theme.BG)
+        self.right_scroller.pack(fill="both", expand=True)
+        right = self.right_scroller.body
 
         self.cand_tree = ttk.Treeview(
             left, columns=("title", "year", "kind", "sub", "source", "score"),
@@ -518,25 +603,45 @@ class RetryDialog(tk.Toplevel):
         cover_box = tk.Frame(right, width=200, height=280, bg="#f2f2f2", highlightbackground="#d0d0d0", highlightthickness=1)
         cover_box.pack(pady=(0, 8))
         cover_box.pack_propagate(False)
-        self.lbl_cover = tk.Label(cover_box, text="封面预览", bg="#f2f2f2", fg="#888")
+        self.lbl_cover = tk.Label(cover_box, text="封面预览", bg="#f2f2f2", fg="#888",
+                                  cursor="hand2")
         self.lbl_cover.pack(expand=True)
+        self.lbl_cover.bind("<Button-1>", lambda _e: self._open_poster_crop_dialog())
 
-        ttk.Label(right, textvariable=self.var_preview_info, justify="left", wraplength=360).pack(anchor="w", fill="x")
-        page_row = ttk.Frame(right)
-        page_row.pack(fill="x", pady=(8, 0))
-        self.btn_open_page = ttk.Button(page_row, text="打开详情页", command=self._open_selected_candidate, state="disabled")
-        self.btn_open_page.pack(side="left", expand=True, fill="x")
-        self.btn_nfo_preview = ttk.Button(page_row, text="NFO 预览", command=self.show_nfo_preview)
-        self.btn_nfo_preview.pack(side="left", expand=True, fill="x", padx=(6, 0))
-        self.btn_nfo_edit = ttk.Button(page_row, text="编辑 NFO", command=self.open_nfo_editor)
+        self.lbl_preview_info = ttk.Label(right, textvariable=self.var_preview_info, justify="left", wraplength=360)
+        self.lbl_preview_info.pack(anchor="w", fill="x")
+        self.btn_open_page = ttk.Button(right, text="打开详情页", command=self._open_selected_candidate, state="disabled")
+        self.btn_open_page.pack(fill="x", pady=(8, 0))
+        # 窄宽度下把“NFO 预览 / 编辑 NFO”单独放一行，避免右侧面板变窄时第三个按钮被挤出
+        nfo_row = ttk.Frame(right)
+        nfo_row.pack(fill="x", pady=(4, 0))
+        self.btn_nfo_preview = ttk.Button(nfo_row, text="NFO 预览", command=self.show_nfo_preview)
+        self.btn_nfo_preview.pack(side="left", expand=True, fill="x")
+        self.btn_nfo_edit = ttk.Button(nfo_row, text="编辑 NFO", command=self.open_nfo_editor)
         self.btn_nfo_edit.pack(side="left", expand=True, fill="x", padx=(6, 0))
         self.btn_confirm = ttk.Button(right, text="确认刮削并整理", command=self.do_confirm, state="disabled")
         self.btn_confirm.pack(fill="x", pady=(6, 0))
-        ttk.Label(
+        self.lbl_confirm_note = ttk.Label(
             right,
             text="确认后：生成 movie.nfo、poster.jpg、fanart.jpg、thumb.jpg，按第一主演建目录并移动原视频（保留原文件名）。",
             foreground="#666", wraplength=360, justify="left",
-        ).pack(anchor="w", pady=(8, 0))
+        )
+        self.lbl_confirm_note.pack(anchor="w", pady=(8, 0))
+
+        def _resize_right_labels(event) -> None:
+            if event.widget is not right:
+                return
+            try:
+                wrap = max(180, int(event.width) - 12)
+                if wrap == self._last_right_wrap:
+                    return
+                self._last_right_wrap = wrap
+                self.lbl_preview_info.configure(wraplength=wrap)
+                self.lbl_confirm_note.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
+        right.bind("<Configure>", _resize_right_labels, add="+")
+        self.bind("<Configure>", self._on_dialog_configure, add="+")
 
         ttk.Label(root, textvariable=self.var_status, relief="sunken", anchor="w", padding=(6, 3)).pack(fill="x", pady=(8, 0))
 
@@ -764,23 +869,42 @@ class RetryDialog(tk.Toplevel):
         self._update_confirm_state()
 
     def _show_preview(self, meta, image, extra: str = "") -> None:
-        lines = ["标题：%s" % (meta.title or "（无）")]
-        if meta.original_title and meta.original_title != meta.title:
-            lines.append("原名：%s" % meta.original_title)
-        if meta.year:
-            lines.append("年份：%s" % meta.year)
-        lines.append("类型：%s" % ("剧集" if (meta.is_tv or meta.kind == "tv") else "电影"))
-        actors = "、".join([str(a) for a in (meta.actors or [])[:8]])
+        nfo_filter = self.app.current_nfo_filter()
+        view_meta = nfo_filters.apply_to_metadata(meta, nfo_filter)
+        lines = ["标题：%s" % (view_meta.title or "（无）")]
+        if view_meta.original_title and view_meta.original_title != view_meta.title:
+            lines.append("原名：%s" % view_meta.original_title)
+        if view_meta.year:
+            lines.append("年份：%s" % view_meta.year)
+        lines.append("类型：%s" % ("剧集" if (view_meta.is_tv or view_meta.kind == "tv") else "电影"))
+        actors = "、".join([str(a) for a in (view_meta.actors or [])[:8]])
         lines.append("演员：%s" % (actors or "（无演员信息）"))
-        if meta.premiered:
-            lines.append("发行日期：%s" % meta.premiered)
-        elif meta.year:
-            lines.append("发行日期：%s" % meta.year)
-        if meta.detail_url:
-            lines.append("详情页：%s" % meta.detail_url)
+        if view_meta.premiered:
+            lines.append("发行日期：%s" % view_meta.premiered)
+        elif view_meta.year:
+            lines.append("发行日期：%s" % view_meta.year)
+        if view_meta.detail_url:
+            lines.append("详情页：%s" % view_meta.detail_url)
+        if nfo_filters.is_active(nfo_filter):
+            filtered_parts = []
+            if nfo_filter.get("filter_directors"):
+                filtered_parts.append("导演")
+            if nfo_filter.get("filter_male_actors"):
+                filtered_parts.append("男演员")
+            lines.append("NFO 过滤：已开启（不写入 %s）" % "、".join(filtered_parts))
         if extra:
             lines.append(extra)
         self.var_preview_info.set("\n".join(lines))
+        try:
+            src = (getattr(meta, "poster_urls", None) or [""])[0]
+            if not src:
+                cands = getattr(meta, "fanart_candidates", None) or []
+                first = cands[0] if cands else None
+                src = (getattr(first, "url", None)
+                       or (first.get("url", "") if isinstance(first, dict) else str(first or "")))
+            self._preview_source_url = str(src or "")
+        except Exception:  # noqa: BLE001
+            self._preview_source_url = ""
         self._refresh_cover(image, "无封面")
 
     def show_nfo_preview(self) -> None:
@@ -789,8 +913,9 @@ class RetryDialog(tk.Toplevel):
             messagebox.showinfo("NFO 预览", "请先选择候选影片或解析详情页网址，再预览 NFO。", parent=self)
             return
         try:
+            nfo_meta = nfo_filters.apply_to_metadata(meta, self.app.current_nfo_filter())
             content = build_nfo_bytes(
-                meta, lockdata=bool(self.app.var_lock_nfo.get())
+                nfo_meta, lockdata=bool(self.app.var_lock_nfo.get())
             ).decode("utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
             messagebox.showwarning("NFO 预览失败", str(exc), parent=self)
@@ -817,18 +942,62 @@ class RetryDialog(tk.Toplevel):
         return dlg
 
     def _refresh_cover(self, image, placeholder: str = "封面预览") -> None:
+        self._preview_source_image = image
         try:
             if image is None:
                 self._preview_photo = None
-                self.lbl_cover.configure(image="", text=placeholder)
+                self.lbl_cover.configure(image="", text=placeholder, cursor="arrow")
                 return
             thumb = image.copy()
             thumb.thumbnail((190, 270))
             photo = ImageTk.PhotoImage(thumb)
             self._preview_photo = photo
-            self.lbl_cover.configure(image=photo, text="")
+            self.lbl_cover.configure(image=photo, text="", cursor="hand2")
         except tk.TclError:
             pass
+
+    def _open_poster_crop_dialog(self) -> None:
+        """点击封面预览打开原图裁切编辑器，保存后自动生成最终 Poster。"""
+        image = self._preview_source_image
+        if image is None:
+            messagebox.showinfo("提示", "当前没有可裁切的封面原图。", parent=self)
+            return
+        from .images import crop_poster_by_box
+        saved = poster_crops.get_manual_crop(self._preview_source_url) if self._preview_source_url else None
+        initial_box = saved["box"] if saved else None
+        aspect = saved["aspect"] if saved else ""  # 无记录时由裁切弹窗按竖版海报/宽图决定默认比例
+        video_path = str(self.task.get("video_path") or "")
+        initial_watermark = (saved.get("watermark") if saved else None) or \
+            self.app._poster_crop_default_watermark(video_path)
+
+        def on_save(box, aspect_label, watermark):
+            if self._preview_source_url:
+                poster_crops.save_manual_crop(self._preview_source_url, box, aspect_label,
+                                              watermark=watermark)
+            cropped = crop_poster_by_box(image, box)
+            if cropped is not None:
+                wm = poster_crops.normalize_watermark(watermark)
+                res_text = self.app._poster_watermark_resolution_text(video_path) \
+                    if wm["resolution"] else ""
+                custom_list = poster_watermarks.parse_custom_labels(wm["custom_text"])
+                preview = apply_poster_watermark(cropped, wm["quick_labels"],
+                                                 resolution=res_text, custom_text=custom_list)
+                self._refresh_cover(preview, "无封面")
+                shown = wm["quick_labels"] + custom_list + ([res_text] if res_text else [])
+                self.var_status.set("已保存手工裁切与自定义水印，确认整理时将自动生成最终 Poster")
+                self._append_log("已保存 Poster 手工裁切区域（比例：%s；水印：%s）" % (
+                    aspect_label, " + ".join(shown) or "无"))
+
+        def on_reset():
+            if self._preview_source_url:
+                poster_crops.delete_manual_crop(self._preview_source_url)
+            self._refresh_cover(image, "无封面")
+            self.var_status.set("已恢复原始封面，整理时不裁切、无自定义水印")
+            self._append_log("已清除 Poster 手工裁切区域与自定义水印，恢复数据源原图")
+
+        PosterCropDialog(self, image, initial_box=initial_box, aspect=aspect,
+                         watermark=initial_watermark, source_url=self._preview_source_url,
+                         on_save=on_save, on_reset=on_reset)
 
     def _open_selected_candidate(self) -> None:
         if self._selected_candidate is None:
@@ -911,7 +1080,10 @@ class RetryDialog(tk.Toplevel):
             return
         task_id = int(self.task["id"])
         lock_nfo = bool(self.app.var_lock_nfo.get())
+        crop_poster_from_fanart = bool(self.app.var_crop_from_fanart.get())
+        poster_watermark = self.app.app_config.library
         actor_aliases = dict(self.app.app_config.actor_aliases)
+        nfo_filter = self.app.current_nfo_filter()
         if self._mode == "url" and self._url_meta is not None:
             try:
                 provider = self._worker_provider(self._url_provider_key)
@@ -930,6 +1102,9 @@ class RetryDialog(tk.Toplevel):
                         conflict_resolver=self.app._resolve_conflict,
                         actor_aliases=actor_aliases,
                         lock_nfo=lock_nfo,
+                        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+                        translation=self.app.app_config.translation,
+                        nfo_filter=nfo_filter,
                     )
                 except Exception as exc:  # noqa: BLE001
                     res = {"ok": False, "error": str(exc)}
@@ -955,6 +1130,9 @@ class RetryDialog(tk.Toplevel):
                         conflict_resolver=self.app._resolve_conflict,
                         actor_aliases=actor_aliases,
                         lock_nfo=lock_nfo,
+                        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+                        translation=self.app.app_config.translation,
+                        nfo_filter=nfo_filter,
                     )
                 except Exception as exc:  # noqa: BLE001
                     res = {"ok": False, "error": str(exc)}
@@ -1072,13 +1250,14 @@ class ManualNfoDialog(tk.Toplevel):
 
     def __init__(self, parent, *, task=None, video_path: str = "", nfo_path=None,
                  fields=None, base_meta=None, lock_nfo: bool = True,
-                 on_saved=None) -> None:
+                 on_saved=None, nfo_filter=None) -> None:
         super().__init__(parent)
         self._task = dict(task or {})
         self._video_path = str(video_path or self._task.get("video_path") or "")
         self._nfo_path = Path(nfo_path) if nfo_path else None
         self._base_meta = base_meta
         self._on_saved = on_saved
+        self._nfo_filter = nfo_filters.normalize_settings(nfo_filter)
         self._initial = {
             str(k): "" if v is None else str(v) for k, v in dict(fields or {}).items()
         }
@@ -1106,6 +1285,17 @@ class ManualNfoDialog(tk.Toplevel):
             text="预设字段填空题：按需填写，留空即不写入；点击“保存”自动生成对应 NFO。",
             foreground="#666",
         ).pack(anchor="w", pady=(0, 6))
+        if nfo_filters.is_active(self._nfo_filter):
+            filter_parts = []
+            if self._nfo_filter.get("filter_directors"):
+                filter_parts.append("导演")
+            if self._nfo_filter.get("filter_male_actors"):
+                filter_parts.append("男演员")
+            ttk.Label(
+                outer,
+                text="当前设置已开启 NFO 内容过滤：保存时不会写入 %s（表单中留空或填写该字段也会被过滤）。" % "、".join(filter_parts),
+                foreground="#b26a00",
+            ).pack(anchor="w", pady=(0, 6))
 
         body = ttk.Frame(outer)
         body.pack(fill="both", expand=True)
@@ -1168,12 +1358,18 @@ class ManualNfoDialog(tk.Toplevel):
         full_row("原标题", "original_title")
         text_row("简介", "plot", 4)
         text_row("原简介", "outline", 3)
+        ttk.Label(form, text="原简介仅在上方填写时写入 NFO，不会自动从简介截取", foreground="#1f7a8c").pack(
+            anchor="w", padx=(86, 0), pady=(0, 2))
+        full_row("类别", "genres")
+        ttk.Label(form, text="多个以逗号、顿号或换行隔开", foreground="#1f7a8c").pack(
+            anchor="w", padx=(86, 0), pady=(0, 2))
         full_row("标签", "tags")
         ttk.Label(form, text="多个以逗号隔开", foreground="#1f7a8c").pack(
             anchor="w", padx=(86, 0), pady=(0, 2))
         pair_row("发行日期", "premiered", "时长", "runtime")
         pair_row("评分", "rating", "想看人数", "want_count")
         pair_row("导演", "directors", "系列", "series")
+        full_row("系列简介", "series_overview")
         pair_row("制作商", "studio", "发行商", "publisher")
         full_row("封面图地址", "poster_url")
         full_row("背景图地址", "fanart_url")
@@ -1214,6 +1410,7 @@ class ManualNfoDialog(tk.Toplevel):
             result = write_manual_nfo(
                 self._nfo_path, fields, base=self._base_meta,
                 video_path=self._video_path, lockdata=bool(self.var_lock.get()),
+                nfo_filter=self._nfo_filter,
             )
         except ValueError as exc:
             self.var_status.set(str(exc))
@@ -1231,7 +1428,7 @@ class ManualNfoDialog(tk.Toplevel):
         msg = "NFO 已保存：\n%s" % result["path"]
         if result.get("changed"):
             if result.get("backup"):
-                msg += "\n原 NFO 已备份：%s" % result["backup"]
+                msg += "\n旧 NFO 已备份到（程序数据目录，不占用影片目录）：%s" % result["backup"]
         else:
             msg += "\n内容未变化，未重写文件。"
         messagebox.showinfo("编辑 NFO", msg, parent=self)
@@ -1243,8 +1440,15 @@ class ScraperApp(tk.Tk):
     def __init__(self, config_file=None, store: Optional[TaskStore] = None) -> None:
         super().__init__()
         self.title("%s v%s - %s" % (APP_NAME, APP_VERSION, APP_DISPLAY_NAME))
-        self.geometry("1300x890")
-        self.minsize(1120, 780)
+        # 初始窗口按屏幕可用区域自适应并居中（常见 1920×1080 下为 1500×940），
+        # 最小尺寸限制为 1280×820，避免窗口化缩得过小时把按钮/表格裁出可视区。
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = min(1500, max(1024, sw - 80))
+        win_h = min(940, max(660, sh - 130))
+        pos_x = max(0, (sw - win_w) // 2)
+        pos_y = max(0, (sh - win_h) // 2 - 10)
+        self.geometry("%dx%d+%d+%d" % (win_w, win_h, pos_x, pos_y))
+        self.minsize(min(1280, win_w), min(820, win_h))
 
         self._config_file = Path(config_file) if config_file else config_path()
         self._profiles = ConfigProfiles(self._config_file)
@@ -1308,10 +1512,25 @@ class ScraperApp(tk.Tk):
         self._image_cache: Dict[str, Any] = {}
         self._preview_ctx: Dict[str, Optional[str]] = {"tab1": None, "batch": None}
         self._preview_photos: Dict[str, Any] = {}
+        self._preview_sources: Dict[str, Dict[str, Any]] = {}
+        # 界面流畅度优化：事件批量处理 + 刷新合并/节流 + 本地封面解码缓存 + 分辨率探测缓存
+        self._poll_batch = False
+        self._pending_logs: List[str] = []
+        self._dashboard_dirty = False
+        self._failures_dirty = False
+        self._actors_dirty = False
+        self._last_failures_refresh = 0.0
+        self._last_actors_refresh = 0.0
+        self._last_dashboard_stats = 0.0
+        self._dashboard_stats_cache: Optional[Dict[str, int]] = None
+        self._cover_image_cache: Dict[Any, Any] = {}
+        self._resolution_text_cache: Dict[Any, str] = {}
+        self._LOG_TEXT_MAX_LINES = 3000
 
         self.var_provider = tk.StringVar(value=self._key_to_display.get(configured_key, configured_key))
         self.var_profile = tk.StringVar(value=self._profile_name)
         self.var_profile_info = tk.StringVar(value="")
+        self.var_profile_info_view = tk.StringVar(value="")
         self.var_proxy = tk.StringVar(value=network.proxy)
         self.var_interval = tk.StringVar(value=str(network.interval))
         self.var_timeout = tk.StringVar(value=str(network.timeout))
@@ -1320,6 +1539,24 @@ class ScraperApp(tk.Tk):
         self.var_recursive = tk.BooleanVar(value=bool(lib.recursive))
         self.var_skip_nfo = tk.BooleanVar(value=bool(lib.skip_if_nfo))
         self.var_lock_nfo = tk.BooleanVar(value=bool(lib.lock_nfo))
+        self.var_nfo_filter_directors = tk.BooleanVar(value=bool(lib.nfo_filter_directors))
+        self.var_nfo_filter_male_actors = tk.BooleanVar(value=bool(lib.nfo_filter_male_actors))
+        self.var_nfo_filter_male_names = tk.StringVar(
+            value=", ".join(nfo_filters.parse_male_names(lib.nfo_filter_male_names)))
+        self.var_crop_from_fanart = tk.BooleanVar(value=bool(lib.poster_crop_from_fanart))
+        self.var_watermark_resolution = tk.BooleanVar(value=bool(lib.poster_watermark_resolution))
+        self.var_wm_ltx_keywords = tk.StringVar(
+            value=poster_watermarks.format_keywords(lib.poster_watermark_ltx_keywords))
+        self.var_wm_crack_keywords = tk.StringVar(
+            value=poster_watermarks.format_keywords(lib.poster_watermark_crack_keywords))
+        self.var_wm_subtitle_keywords = tk.StringVar(
+            value=poster_watermarks.format_keywords(lib.poster_watermark_subtitle_keywords))
+        self.var_rename_by_number = tk.BooleanVar(value=bool(lib.organizer_rename_by_number))
+        self.var_source_cleanup = tk.BooleanVar(value=bool(lib.source_cleanup_enabled))
+        self.var_source_cleanup_keywords = tk.StringVar(
+            value=poster_watermarks.format_keywords(lib.source_cleanup_keywords))
+        self.var_source_cleanup_include_videos = tk.BooleanVar(
+            value=bool(lib.source_cleanup_include_videos))
         self.var_cache_enabled = tk.BooleanVar(value=bool(cache_cfg.enabled))
         self.var_cache_ttl = tk.StringVar(value=str(cache_cfg.ttl_hours))
         self.var_cache_info = tk.StringVar(value="")
@@ -1334,6 +1571,11 @@ class ScraperApp(tk.Tk):
             k: tk.StringVar(value=str(round(float(v), 2))) for k, v in multi_cfg.weights.items()
         }
         self._multi_priority: List[str] = list(multi_cfg.providers)
+        known_multi = [k for k, _ in (self._provider_choices or provider_choices())]
+        self._multi_checked: set = (
+            set(k for k in multi_cfg.providers if k in known_multi)
+            if multi_cfg.providers else set(known_multi)
+        )
         self.var_provider_health = tk.StringVar(value="尚未检查数据源连接")
         emby_cfg = self.app_config.emby.normalized()
         self.var_emby_enabled = tk.BooleanVar(value=bool(emby_cfg.enabled))
@@ -1343,6 +1585,33 @@ class ScraperApp(tk.Tk):
         self.var_emby_timeout = tk.StringVar(value=str(emby_cfg.timeout))
         self.var_backup_info = tk.StringVar(value="备份目录：data\\backups（默认保留最近 10 份）")
         self.var_emby_info = tk.StringVar(value="可选 Emby 联动：仅调用 HTTP API 刷新，不访问 Emby 数据库，默认关闭。")
+        tr_cfg = self.app_config.translation.normalized()
+        if tr_cfg.scope == "title" and "plot" in tr_cfg.fields:
+            # 启动自愈：历史配置勾选了「简介」翻译字段但 API 翻译范围为「仅翻译标题」时，
+            # 以简介字段为准对齐为「标题和简介」（否则勾了简介也不会翻译简介）。
+            tr_cfg.scope = "title_overview"
+        engine_label = {
+            "local": TR_ENGINE_LOCAL, "llm": TR_ENGINE_LLM, "api": TR_ENGINE_API,
+        }.get(tr_cfg.engine, TR_ENGINE_LOCAL)
+        self.var_tr_enabled = tk.BooleanVar(value=bool(tr_cfg.enabled))
+        self.var_tr_engine = tk.StringVar(value=engine_label)
+        self.var_tr_target = tk.StringVar(value=tr_cfg.target_language)
+        self.var_tr_fields = {f: tk.BooleanVar(value=f in tr_cfg.fields) for f in TRANSLATION_FIELDS}
+        self.var_tr_prompt = tk.StringVar(value=tr_cfg.prompt)
+        self.var_tr_api_url = tk.StringVar(
+            value=tr_cfg.api_url or (DEFAULT_TRANSLATOR_API_URL if tr_cfg.engine == "api" else ""))
+        self.var_tr_api_key = tk.StringVar(value=tr_cfg.api_key)
+        self.var_tr_model = tk.StringVar(value=tr_cfg.model)
+        self.var_tr_source_lang = tk.StringVar(value=dict(
+            (v, k) for k, v in TR_SOURCE_LANG_OPTIONS).get(tr_cfg.source_language, "自动识别 (auto)"))
+        self.var_tr_jav = tk.BooleanVar(value=bool(tr_cfg.translate_jav))
+        self.var_tr_western = tk.BooleanVar(value=bool(tr_cfg.translate_western))
+        self.var_tr_scope = tk.StringVar(value=dict(
+            (v, k) for k, v in TR_SCOPE_OPTIONS).get(tr_cfg.scope, "标题和简介"))
+        self.var_tr_force = tk.BooleanVar(value=bool(tr_cfg.force_retranslate))
+        self.var_tr_timeout = tk.StringVar(value=str(tr_cfg.timeout))
+        from . import translator as _translator
+        self.var_tr_status = tk.StringVar(value=_translator.model_status_text(self.app_config.translation))
         self.var_library_info = tk.StringVar(value="增量扫描 / 重复检测 / 多版本 / 字幕状态（全部只读，不删除任何文件）")
         self.var_img_info = tk.StringVar(value="输入 Work ID 加载图片候选；支持校验、选中、替换、锁定、独立重试。")
         self.var_dash_recovery = tk.StringVar(value="启动恢复：无异常批次")
@@ -1382,15 +1651,22 @@ class ScraperApp(tk.Tk):
 
     # ------------------------------------------------------------------ 顶部 UI 构建
     def _build_ui(self) -> None:
-        style = ttk.Style(self)
+        ui_theme.apply_theme(self)
+        ui_theme.apply_window_icon(self)
         try:
-            style.configure("Treeview", rowheight=26)
-            style.configure("Card.TLabel", font=("Microsoft YaHei UI", 20, "bold"))
+            style = ttk.Style(self)
+            style.configure("Treeview", rowheight=28)
+            style.configure("Card.TLabel", font=(ui_theme.FONT, 20, "bold"))
+        except tk.TclError:
+            pass
+        try:
+            self.configure(bg=ui_theme.BG)
         except tk.TclError:
             pass
 
-        self.notebook = ttk.Notebook(self)
-        self.tab_dash = ttk.Frame(self.notebook, padding=12)
+        # 侧边栏导航（兼容原 ttk.Notebook 接口：add / tabs / tab / select）
+        self.notebook = ui_theme.SidebarNotebook(self, brand=APP_DISPLAY_NAME)
+        self.tab_dash = ttk.Frame(self.notebook, padding=(4, 2, 4, 4))
         self.tab_batch = ttk.Frame(self.notebook, padding=8)
         self.tab_actors = ttk.Frame(self.notebook, padding=8)
         self.tab_failures = ttk.Frame(self.notebook, padding=8)
@@ -1399,17 +1675,17 @@ class ScraperApp(tk.Tk):
         self.tab_settings = ttk.Frame(self.notebook, padding=10)
         self.tab_images = ttk.Frame(self.notebook, padding=8)
         self.tab_library = ttk.Frame(self.notebook, padding=8)
-        self.notebook.add(self.tab_dash, text=" 工作台 ")
-        self.notebook.add(self.tab_batch, text=" 智能刮削 ")
-        self.notebook.add(self.tab_actors, text=" 演员库 ")
-        self.notebook.add(self.tab_failures, text=" 任务中心 ")
-        self.notebook.add(self.tab_search, text=" 手动搜索 ")
-        self.notebook.add(self.tab_providers, text=" 数据源中心 ")
-        self.notebook.add(self.tab_images, text=" 图片中心 ")
-        self.notebook.add(self.tab_library, text=" 媒体库管理 ")
-        self.notebook.add(self.tab_settings, text=" 设置 ")
+        self.notebook.add(self.tab_dash, text="工作台")
+        self.notebook.add(self.tab_batch, text="智能刮削")
+        self.notebook.add(self.tab_actors, text="演员库")
+        self.notebook.add(self.tab_failures, text="任务中心")
+        self.notebook.add(self.tab_search, text="手动搜索")
+        self.notebook.add(self.tab_providers, text="数据源中心")
+        self.notebook.add(self.tab_images, text="图片中心")
+        self.notebook.add(self.tab_library, text="媒体库管理")
+        self.notebook.add(self.tab_settings, text="设置")
         self._build_profile_bar()
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        self.notebook.pack(fill="both", expand=True)
 
         self._build_dashboard_tab()
         self._build_batch_tab()
@@ -1421,13 +1697,26 @@ class ScraperApp(tk.Tk):
         self._build_library_tab()
         self._build_settings_tab()
 
-        ttk.Label(self, textvariable=self.var_status, relief="sunken", anchor="w", padding=(8, 3)).pack(
-            side="bottom", fill="x"
+        # 底部日志默认折叠，保留原 log_text 控件及全部写入逻辑。
+        self._log_expanded = False
+        self.var_log_toggle = tk.StringVar(value="运行日志　展开")
+        log_frame = tk.Frame(self, bg=ui_theme.BG, highlightthickness=1,
+                             highlightbackground=ui_theme.CARD_BORDER, bd=0)
+        log_frame.pack(side="bottom", fill="x")
+        log_header = ttk.Frame(log_frame, style="Chrome.TFrame", padding=(12, 6))
+        log_header.pack(fill="x")
+        self.btn_log_toggle = ttk.Button(
+            log_header, textvariable=self.var_log_toggle, command=self.toggle_log, width=16)
+        self.btn_log_toggle.pack(side="left")
+        ttk.Label(log_header, textvariable=self.var_status, style="Muted.TLabel",
+                  anchor="w").pack(side="left", fill="x", expand=True, padx=(12, 0))
+        self.log_body = ttk.Frame(log_frame, padding=(12, 0, 12, 10))
+        self.log_text = tk.Text(
+            self.log_body, height=7, wrap="word", state="disabled", font=("Consolas", 9),
+            bg=ui_theme.SURFACE, fg=ui_theme.MUTED, relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=ui_theme.BORDER, padx=10, pady=8,
         )
-        log_frame = ttk.LabelFrame(self, text="运行日志", padding=4)
-        log_frame.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
-        self.log_text = tk.Text(log_frame, height=6, wrap="word", state="disabled", font=("Consolas", 9))
-        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        log_scroll = ttk.Scrollbar(self.log_body, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
@@ -1443,9 +1732,9 @@ class ScraperApp(tk.Tk):
         return [self._profiles.DEFAULT_NAME]
 
     def _build_profile_bar(self) -> None:
-        bar = ttk.Frame(self, padding=(10, 6, 10, 0))
+        bar = ttk.Frame(self.notebook.topbar, padding=(4, 10, 6, 4))
         bar.pack(fill="x")
-        ttk.Label(bar, text="配置方案：").pack(side="left")
+        ttk.Label(bar, text="配置方案：", style="Muted.TLabel").pack(side="left")
         self.profile_box = ttk.Combobox(
             bar, textvariable=self.var_profile, state="readonly", width=22,
             values=self._profile_display_names(),
@@ -1460,8 +1749,8 @@ class ScraperApp(tk.Tk):
         self.btn_profile_rename.pack(side="left", padx=(6, 0))
         self.btn_profile_delete = ttk.Button(bar, text="删除…", command=self.delete_profile)
         self.btn_profile_delete.pack(side="left", padx=(6, 0))
-        ttk.Label(bar, textvariable=self.var_profile_info, foreground="#666").pack(
-            side="left", padx=(10, 0), fill="x", expand=True)
+        ttk.Label(bar, textvariable=self.var_profile_info_view, style="Muted.TLabel", anchor="w").pack(
+            side="left", padx=(10, 0))
         ttk.Button(bar, text="打开配置目录", command=self.open_profile_dir).pack(side="right")
 
     def _refresh_profile_ui(self) -> None:
@@ -1477,9 +1766,11 @@ class ScraperApp(tk.Tk):
         if self._profiles.initialized:
             self.var_profile_info.set(
                 "当前配置：[%s]    存储：%s" % (self._profile_name, directory))
+            self.var_profile_info_view.set("当前配置：[%s]" % self._profile_name)
         else:
             self.var_profile_info.set(
                 "当前为默认 config.json；新建/重命名/切换配置后，配置方案保存在：%s" % directory)
+            self.var_profile_info_view.set("当前为默认配置 config.json")
 
     def _on_profile_selected(self, _event=None) -> None:
         target = self.var_profile.get().strip()
@@ -1536,6 +1827,23 @@ class ScraperApp(tk.Tk):
         self.var_recursive.set(bool(lib.recursive))
         self.var_skip_nfo.set(bool(lib.skip_if_nfo))
         self.var_lock_nfo.set(bool(lib.lock_nfo))
+        self.var_nfo_filter_directors.set(bool(lib.nfo_filter_directors))
+        self.var_nfo_filter_male_actors.set(bool(lib.nfo_filter_male_actors))
+        self.var_nfo_filter_male_names.set(", ".join(lib.nfo_filter_male_names))
+        self.var_crop_from_fanart.set(bool(lib.poster_crop_from_fanart))
+        self.var_watermark_resolution.set(bool(lib.poster_watermark_resolution))
+        self.var_wm_ltx_keywords.set(
+            poster_watermarks.format_keywords(lib.poster_watermark_ltx_keywords))
+        self.var_wm_crack_keywords.set(
+            poster_watermarks.format_keywords(lib.poster_watermark_crack_keywords))
+        self.var_wm_subtitle_keywords.set(
+            poster_watermarks.format_keywords(lib.poster_watermark_subtitle_keywords))
+        self.var_rename_by_number.set(bool(lib.organizer_rename_by_number))
+        self.var_source_cleanup.set(bool(lib.source_cleanup_enabled))
+        self.var_source_cleanup_keywords.set(
+            poster_watermarks.format_keywords(lib.source_cleanup_keywords))
+        self.var_source_cleanup_include_videos.set(
+            bool(lib.source_cleanup_include_videos))
         self.var_cache_enabled.set(bool(cache_cfg.enabled))
         self.var_cache_ttl.set(str(cache_cfg.ttl_hours))
         self.var_multi_enabled.set(bool(multi_cfg.enabled))
@@ -1549,12 +1857,18 @@ class ScraperApp(tk.Tk):
             if var is not None:
                 var.set(str(round(float(multi_cfg.weights.get(key, default)), 2)))
         self._multi_priority = list(multi_cfg.providers)
+        known_multi = [k for k, _ in (self._provider_choices or provider_choices())]
+        self._multi_checked = (
+            set(k for k in multi_cfg.providers if k in known_multi)
+            if multi_cfg.providers else set(known_multi)
+        )
         self.var_emby_enabled.set(bool(emby_cfg.enabled))
         self.var_emby_url.set(emby_cfg.url)
         self.var_emby_key.set(emby_cfg.api_key)
         self.var_emby_refresh.set(bool(emby_cfg.refresh_on_success))
         self.var_emby_timeout.set(str(emby_cfg.timeout))
         self.var_provider_health.set("尚未检查数据源连接")
+        self._apply_translation_config_to_vars(cfg.translation)
 
         self._refresh_path_widgets()
         self._update_path_summaries()
@@ -1703,59 +2017,127 @@ class ScraperApp(tk.Tk):
     # ------------------------------------------------------------------ 工作台
     def _build_dashboard_tab(self) -> None:
         tab = self.tab_dash
-        ttk.Label(tab, text="运行概览", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
-        ttk.Label(
-            tab,
-            text="流程：设置源目录与输出目录 → 批量刮削自动识别、搜索、刮削 → 按第一主演建立演员目录 → 每部影片独立文件夹 → 成功后移动；失败影片保留原位并进入失败任务中心。",
-            foreground="#666", wraplength=1150, justify="left",
-        ).pack(anchor="w", pady=(2, 10))
+        bg, card_bg, dark_bg = ui_theme.BG, ui_theme.CARD_BG, ui_theme.DARK_BG
 
-        cards = ttk.Frame(tab)
-        cards.pack(fill="x")
+        # ---------------- 顶部两张卡：黑色主卡「开始刮削」 + 浅灰「维护」
+        top = tk.Frame(tab, bg=bg)
+        top.pack(fill="x")
+        top.columnconfigure(0, weight=3)
+        top.columnconfigure(1, weight=1, minsize=290)
+
+        hero = ui_theme.RoundedCard(top, bg=dark_bg, radius=24, padx=28, pady=22, outer_bg=bg)
+        hero.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        hb = hero.body
+        hero_head = tk.Frame(hb, bg=dark_bg)
+        hero_head.pack(fill="x")
+        tk.Label(hero_head, text="开始刮削", font=(ui_theme.FONT, 26, "bold"),
+                 bg=dark_bg, fg=ui_theme.TEXT_ON_DARK).pack(side="left")
+        tk.Label(hero_head, text="✂", font=(ui_theme.FONT, 14),
+                 bg=dark_bg, fg=ui_theme.MUTED_ON_DARK).pack(side="right")
+        tk.Label(
+            hb,
+            text="进入工作台执行元数据提取、识别与整理；扫描与输出概览会在完成刮削后保持更新。",
+            font=(ui_theme.FONT, 11), bg=dark_bg, fg=ui_theme.MUTED_ON_DARK,
+            justify="left", wraplength=660, anchor="w",
+        ).pack(anchor="w", pady=(10, 22))
+
+        hero_bottom = tk.Frame(hb, bg=dark_bg)
+        hero_bottom.pack(fill="x")
+        metrics = tk.Frame(hero_bottom, bg=dark_bg)
+        metrics.pack(side="left")
+        for key, label in (("total", "影片总数"), ("success", "已入库")):
+            cell = tk.Frame(metrics, bg=dark_bg)
+            cell.pack(side="left", padx=(0, 36))
+            tk.Label(cell, text=label, font=(ui_theme.FONT, 9), bg=dark_bg,
+                     fg=ui_theme.MUTED_ON_DARK).pack(anchor="w")
+            tk.Label(cell, textvariable=self.var_dash[key], font=(ui_theme.FONT, 20, "bold"),
+                     bg=dark_bg, fg=ui_theme.TEXT_ON_DARK).pack(anchor="w")
+        ttk.Button(
+            hero_bottom, text="▶  前往工作台", style="HeroWhite.TButton",
+            command=lambda: self.notebook.select(self.tab_batch),
+        ).pack(side="right", anchor="s")
+
+        maint = ui_theme.RoundedCard(top, bg=card_bg, radius=24, padx=24, pady=22, outer_bg=bg)
+        maint.grid(row=0, column=1, sticky="nsew")
+        mb = maint.body
+        maint_head = tk.Frame(mb, bg=card_bg)
+        maint_head.pack(fill="x")
+        tk.Label(maint_head, text="维护", font=(ui_theme.FONT, 15, "bold"),
+                 bg=card_bg, fg=ui_theme.TEXT).pack(side="left")
+        tk.Label(maint_head, text="✚", font=(ui_theme.FONT, 12),
+                 bg=card_bg, fg=ui_theme.MUTED).pack(side="right")
+        tk.Label(
+            mb, text="预览目录变更、修复元数据并处理批量重写。",
+            font=(ui_theme.FONT, 10), bg=card_bg, fg=ui_theme.MUTED,
+            justify="left", wraplength=230, anchor="w",
+        ).pack(anchor="w", pady=(10, 20))
+        ttk.Button(
+            mb, text="去任务中心", style="Primary.TButton",
+            command=lambda: self.notebook.select(self.tab_failures),
+        ).pack(fill="x")
+
+        # ---------------- 统计卡片行
+        stats_row = tk.Frame(tab, bg=bg)
+        stats_row.pack(fill="x", pady=(14, 0))
         specs = [
-            ("total", "扫描影片总数", "#1565c0"),
-            ("waiting", "等待处理", "#b26a00"),
-            ("processing", "正在刮削", "#1565c0"),
-            ("success", "成功", "#1a7f37"),
-            ("failed", "失败", "#c62828"),
-            ("today", "今日整理数量", "#1a7f37"),
+            ("total", "扫描影片总数"),
+            ("waiting", "等待处理"),
+            ("processing", "正在刮削"),
+            ("success", "成功"),
+            ("failed", "失败"),
+            ("today", "今日整理数量"),
         ]
         self._dash_cards = {}
-        for idx, (key, label, color) in enumerate(specs):
-            card = ttk.LabelFrame(cards, text=label, padding=(10, 6))
-            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
-            cards.columnconfigure(idx, weight=1)
-            lbl = tk.Label(card, textvariable=self.var_dash[key], font=("Microsoft YaHei UI", 20, "bold"),
-                           fg=color, bg=self._card_bg())
-            lbl.pack(anchor="w")
+        for idx, (key, label) in enumerate(specs):
+            card = ui_theme.RoundedCard(stats_row, bg=card_bg, radius=16, padx=16, pady=12, outer_bg=bg)
+            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 10, 0))
+            stats_row.columnconfigure(idx, weight=1)
+            tk.Label(card.body, text=label, font=(ui_theme.FONT, 9),
+                     bg=card_bg, fg=ui_theme.MUTED).pack(anchor="w")
+            lbl = tk.Label(card.body, textvariable=self.var_dash[key], font=(ui_theme.FONT, 19, "bold"),
+                           bg=card_bg, fg=ui_theme.TEXT)
+            lbl.pack(anchor="w", pady=(2, 0))
             self._dash_cards[key] = lbl
 
-        prog = ttk.LabelFrame(tab, text="当前任务进度", padding=(10, 8))
-        prog.pack(fill="x", pady=(12, 0))
-        self.dash_bar = ttk.Progressbar(prog, mode="determinate", maximum=100)
-        self.dash_bar.pack(fill="x")
-        ttk.Label(prog, textvariable=self.var_dash_progress).pack(anchor="w", pady=(4, 0))
+        # ---------------- 进度卡片
+        prog = ui_theme.RoundedCard(tab, bg=card_bg, radius=18, padx=18, pady=14, outer_bg=bg)
+        prog.pack(fill="x", pady=(14, 0))
+        pb = prog.body
+        tk.Label(pb, text="当前任务进度", font=(ui_theme.FONT, 10, "bold"),
+                 bg=card_bg, fg=ui_theme.TEXT).pack(anchor="w")
+        self.dash_bar = ttk.Progressbar(pb, mode="determinate", maximum=100)
+        self.dash_bar.pack(fill="x", pady=(8, 0))
+        tk.Label(pb, textvariable=self.var_dash_progress, font=(ui_theme.FONT, 10),
+                 bg=card_bg, fg=ui_theme.MUTED).pack(anchor="w", pady=(6, 0))
 
-        actions = ttk.Frame(tab)
+        # ---------------- 操作按钮行
+        actions = tk.Frame(tab, bg=bg)
         actions.pack(fill="x", pady=(14, 0))
-        ttk.Button(actions, text="前往批量刮削", command=lambda: self.notebook.select(self.tab_batch)).pack(side="left")
-        ttk.Button(actions, text="前往失败任务", command=lambda: self.notebook.select(self.tab_failures)).pack(side="left", padx=6)
-        ttk.Button(actions, text="打开整理输出目录", command=self.open_output_dir).pack(side="left", padx=6)
-        ttk.Button(actions, text="刷新数据", command=self.refresh_all).pack(side="left", padx=6)
+        ttk.Button(actions, text="前往批量刮削",
+                   command=lambda: self.notebook.select(self.tab_batch)).pack(side="left")
+        ttk.Button(actions, text="前往失败任务",
+                   command=lambda: self.notebook.select(self.tab_failures)).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="打开整理输出目录", command=self.open_output_dir).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="刷新数据", command=self.refresh_all).pack(side="left", padx=(8, 0))
 
-        tips = ttk.LabelFrame(tab, text="说明", padding=(10, 8))
-        tips.pack(fill="x", pady=(16, 0))
-        ttk.Label(
-            tips,
+        # ---------------- 说明卡片
+        tips = ui_theme.RoundedCard(tab, bg=card_bg, radius=18, padx=18, pady=14, outer_bg=bg)
+        tips.pack(fill="x", pady=(14, 0))
+        tb = tips.body
+        tk.Label(tb, text="说明", font=(ui_theme.FONT, 10, "bold"),
+                 bg=card_bg, fg=ui_theme.TEXT).pack(anchor="w")
+        tk.Label(
+            tb,
             text=(
                 "· 工作台数据来自本地任务数据库（data/tasks.db），关闭程序后记录不丢失，重启自动恢复未完成任务。\n"
                 "· “等待处理”包含待处理与待人工确认的影片；“失败”包含失败与未匹配影片。\n"
                 "· 只有唯一可靠匹配才会自动刮削，多候选/无法确定的影片进入“失败任务”页由人工补刮。\n"
                 "· 原视频文件永远不会被改名或删除；仅整理成功后移动到输出目录，移动失败会保留/还原源文件。"
             ),
-            justify="left", foreground="#555",
-        ).pack(anchor="w")
-        ttk.Label(tab, textvariable=self.var_dash_recovery, foreground="#555").pack(anchor="w", pady=(4, 0))
+            justify="left", font=(ui_theme.FONT, 10), bg=card_bg, fg=ui_theme.MUTED, wraplength=1100,
+        ).pack(anchor="w", pady=(4, 0))
+        tk.Label(tb, textvariable=self.var_dash_recovery, font=(ui_theme.FONT, 10),
+                 bg=card_bg, fg=ui_theme.MUTED).pack(anchor="w", pady=(4, 0))
 
     def _card_bg(self) -> str:
         try:
@@ -1764,7 +2146,12 @@ class ScraperApp(tk.Tk):
             return "#f0f0f0"
 
     def _refresh_dashboard(self) -> None:
-        st = self.store.stats()
+        now = time.monotonic()
+        st = self._dashboard_stats_cache
+        if st is None or not self._batch_running or (now - self._last_dashboard_stats >= 0.5):
+            st = self.store.stats()
+            self._dashboard_stats_cache = st
+            self._last_dashboard_stats = now
         self.var_dash["total"].set(str(st["total"]))
         self.var_dash["waiting"].set(str(st["waiting"]))
         self.var_dash["processing"].set(str(st["processing"]))
@@ -1806,11 +2193,12 @@ class ScraperApp(tk.Tk):
         tab = self.tab_batch
         path_frame = ttk.LabelFrame(tab, text="路径摘要（在“设置”页修改源目录 / 排除目录 / 输出目录）", padding=(8, 4))
         path_frame.pack(fill="x")
+        path_frame.columnconfigure(1, weight=1)
         ttk.Label(path_frame, text="扫描目录：").grid(row=0, column=0, sticky="nw")
-        ttk.Label(path_frame, textvariable=self.var_scan_summary, wraplength=920, justify="left").grid(
+        ttk.Label(path_frame, textvariable=self.var_scan_summary, wraplength=760, justify="left").grid(
             row=0, column=1, sticky="w", columnspan=2)
         ttk.Label(path_frame, text="输出目录：").grid(row=1, column=0, sticky="nw", pady=(2, 0))
-        ttk.Label(path_frame, textvariable=self.var_out_summary, wraplength=920, justify="left").grid(
+        ttk.Label(path_frame, textvariable=self.var_out_summary, wraplength=760, justify="left").grid(
             row=1, column=1, sticky="w", columnspan=2, pady=(2, 0))
         ttk.Button(path_frame, text="修改路径设置…", command=lambda: self.notebook.select(self.tab_settings)).grid(
             row=0, column=2, rowspan=2, sticky="e", padx=(8, 0))
@@ -1828,8 +2216,8 @@ class ScraperApp(tk.Tk):
         self.btn_clear_tasks.pack(side="left", padx=(0, 6))
         ttk.Label(
             bar,
-            text="扫描 → 识别 → 搜索 → 唯一可靠自动刮削 / 多候选待确认 → 成功移动，失败保留原位登记（可暂停 / 继续）",
-            foreground="#666",
+            text="扫描 → 识别 → 搜索 → 刮削 → 整理（可暂停 / 继续）",
+            foreground="#6E6E73",
         ).pack(side="left", padx=(10, 0))
 
         self.progress = ttk.Progressbar(tab, mode="determinate", maximum=100)
@@ -1894,8 +2282,10 @@ class ScraperApp(tk.Tk):
         box = tk.Frame(bottom, width=150, height=210, bg="#f2f2f2", highlightbackground="#d0d0d0", highlightthickness=1)
         box.pack(side="left", padx=(0, 10))
         box.pack_propagate(False)
-        self.lbl_cover2 = tk.Label(box, text="封面预览", bg="#f2f2f2", fg="#888")
+        self.lbl_cover2 = tk.Label(box, text="封面预览", bg="#f2f2f2", fg="#888",
+                                   cursor="hand2")
         self.lbl_cover2.pack(expand=True)
+        self.lbl_cover2.bind("<Button-1>", lambda _e: self._open_poster_crop_dialog("batch"))
 
         side = ttk.Frame(bottom)
         side.pack(side="left", fill="both", expand=True)
@@ -1908,6 +2298,14 @@ class ScraperApp(tk.Tk):
         self.btn_nfo_preview.pack(side="left", expand=True, fill="x", padx=(6, 0))
         self.btn_nfo_edit = ttk.Button(page_row, text="编辑 NFO", command=self.open_manual_nfo_editor)
         self.btn_nfo_edit.pack(side="left", expand=True, fill="x", padx=(6, 0))
+        loc_row = ttk.Frame(side)
+        loc_row.pack(fill="x", pady=(4, 0))
+        self.btn_open_detail_dir = ttk.Button(loc_row, text="打开文件所在目录",
+                                              command=self.open_selected_source_dir, state="disabled")
+        self.btn_open_detail_dir.pack(fill="x")
+        self.btn_field_sources = ttk.Button(loc_row, text="字段来源与冲突（只读）",
+                                            command=self.show_field_sources, state="disabled")
+        self.btn_field_sources.pack(fill="x", pady=(4, 0))
         self.btn_confirm = ttk.Button(side, text="确认刮削并整理", command=self.confirm_batch_scrape, state="disabled")
         self.btn_confirm.pack(fill="x", pady=(4, 0))
         self.btn_skip = ttk.Button(side, text="跳过此影片", command=self.skip_task, state="disabled")
@@ -1922,8 +2320,24 @@ class ScraperApp(tk.Tk):
         ttk.Button(bar, text="打开演员目录", command=self.open_actor_dir).pack(side="left", padx=6)
         ttk.Button(bar, text="打开所选影片目录", command=self.open_actor_movie_dir).pack(side="left", padx=6)
         ttk.Button(bar, text="演员别名映射…", command=self.open_actor_alias_dialog).pack(side="left", padx=6)
-        ttk.Label(bar, text="规则：按刮削数据中演员原始顺序取第一位作为演员目录；只建一个目录，不复制影片；可用别名映射统一目录名。",
-                  foreground="#666").pack(side="left", padx=(10, 0))
+        self.lbl_actor_rule = ttk.Label(
+            tab,
+            text="规则：按刮削数据中演员原始顺序取第一位作为演员目录；只建一个目录，不复制影片；可用别名映射统一目录名。",
+            foreground="#666", justify="left", wraplength=1040,
+        )
+        self.lbl_actor_rule.pack(anchor="w", pady=(0, 6))
+
+        def _resize_actor_rule(event) -> None:
+            try:
+                wrap = max(300, int(event.width) - 4)
+                if wrap == self._actor_rule_wrap:
+                    return
+                self._actor_rule_wrap = wrap
+                self.lbl_actor_rule.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
+        self._actor_rule_wrap = -1
+        tab.bind("<Configure>", _resize_actor_rule, add="+")
 
         body = ttk.PanedWindow(tab, orient="horizontal")
         body.pack(fill="both", expand=True)
@@ -2013,10 +2427,14 @@ class ScraperApp(tk.Tk):
         self.btn_retry_network.pack(side="left", padx=(0, 6))
         self.btn_export_csv = ttk.Button(bar2, text="导出 CSV…", command=self.export_failures_csv)
         self.btn_export_csv.pack(side="left")
+        self.btn_clear_failures = ttk.Button(
+            bar2, text="清空失败列表", command=self.clear_failure_list)
+        self.btn_clear_failures.pack(side="left", padx=(8, 0))
 
         ttk.Label(
             tab,
-            text="失败/待确认影片严格保留在原目录，不移动、不复制、不删除。双击某行打开补刮窗口；按住 Ctrl/Shift 可多选后批量重试；右键可复制错误详情或打开原目录。",
+            text="失败/待确认影片严格保留在原目录，不移动、不复制、不删除。双击某行打开补刮窗口；按住 Ctrl/Shift 可多选后批量重试；右键可复制错误详情、打开原目录或清除选中失败任务。"
+                 "清空失败列表只删除任务记录（清空前自动备份），不删除任何视频、NFO、图片或文件夹；清除后不再显示在任务中心与批量刮削任务列表。",
             foreground="#666", wraplength=1180, justify="left",
         ).pack(anchor="w", pady=(0, 4))
 
@@ -2052,6 +2470,8 @@ class ScraperApp(tk.Tk):
         self.fail_menu.add_command(label="按网址刮削…", command=lambda: self.open_retry_dialog("url"))
         self.fail_menu.add_separator()
         self.fail_menu.add_command(label="自动重试选中", command=self.retry_selected_failures)
+        self.fail_menu.add_separator()
+        self.fail_menu.add_command(label="清除选中失败任务…", command=self.clear_selected_failures)
         self.fail_menu.add_separator()
         self.fail_menu.add_command(label="打开原文件目录", command=self.open_failure_source_dir)
         self.fail_menu.add_command(label="查看错误详情", command=self.show_failure_detail)
@@ -2100,8 +2520,10 @@ class ScraperApp(tk.Tk):
         box = tk.Frame(right, width=240, height=330, bg="#f2f2f2", highlightbackground="#d0d0d0", highlightthickness=1)
         box.pack(pady=(0, 6))
         box.pack_propagate(False)
-        self.lbl_cover1 = tk.Label(box, text="封面预览", bg="#f2f2f2", fg="#888")
+        self.lbl_cover1 = tk.Label(box, text="封面预览", bg="#f2f2f2", fg="#888",
+                                   cursor="hand2")
         self.lbl_cover1.pack(expand=True)
+        self.lbl_cover1.bind("<Button-1>", lambda _e: self._open_poster_crop_dialog("tab1"))
 
         ttk.Label(right, textvariable=self.var_info1, wraplength=270, justify="left").pack(anchor="w", fill="x")
         self.btn_detail1 = ttk.Button(right, text="打开详情页", command=lambda: self._open_selected(self.tree1, self._tab1_results))
@@ -2125,18 +2547,30 @@ class ScraperApp(tk.Tk):
                   foreground="#666").pack(side="left", padx=(10, 0))
 
         btns = ttk.Frame(tab)
-        btns.pack(fill="x", pady=(0, 8))
+        btns.pack(fill="x", pady=(0, 4))
         ttk.Button(btns, text="刷新数据源", command=self.refresh_provider_plugins).pack(side="left")
         ttk.Button(btns, text="打开插件目录", command=self.open_provider_plugin_dir).pack(side="left", padx=(6, 0))
         ttk.Button(btns, text="导入数据源文件…", command=self.import_provider_plugin).pack(side="left", padx=(6, 0))
-        ttk.Label(
-            btns,
-            text="插件目录：%s（把数据源 .py 文件放进去，点击“刷新数据源”即可生效，无需重新打包）" % plugin_dir(),
-            foreground="#666",
-        ).pack(side="left", padx=(12, 0))
-
         self.btn_test_provider = ttk.Button(btns, text="检查数据源连接", command=self.test_providers)
         self.btn_test_provider.pack(side="left", padx=(6, 0))
+        self.lbl_plugin_dir = ttk.Label(
+            tab,
+            text="插件目录：%s（把数据源 .py 文件放进去，点击“刷新数据源”即可生效，无需重新打包）" % plugin_dir(),
+            foreground="#666", justify="left", wraplength=1040,
+        )
+        self.lbl_plugin_dir.pack(anchor="w", pady=(0, 8))
+
+        def _resize_plugin_hint(event) -> None:
+            try:
+                wrap = max(300, int(event.width) - 20)
+                if wrap == self._plugin_hint_wrap:
+                    return
+                self._plugin_hint_wrap = wrap
+                self.lbl_plugin_dir.configure(wraplength=wrap)
+            except tk.TclError:
+                pass
+        self._plugin_hint_wrap = -1
+        tab.bind("<Configure>", _resize_plugin_hint, add="+")
         self.prov_tree = ttk.Treeview(
             tab, columns=("key", "name", "url", "origin", "desc", "caps", "health"),
             show="headings", height=6,
@@ -2241,6 +2675,10 @@ class ScraperApp(tk.Tk):
                 var = tk.StringVar(value="" if value is None else str(value))
                 ttk.Entry(frame, textvariable=var, width=40, show="*").grid(row=row * 2, column=1, sticky="w")
                 self._option_vars[name] = ("password", var)
+                if name == "cookie" and key in BROWSER_COOKIE_DOMAINS:
+                    ttk.Button(frame, text="从浏览器读取", command=self.import_browser_cookies).grid(
+                        row=row * 2, column=2, sticky="w", padx=(8, 0)
+                    )
             else:
                 var = tk.StringVar(value="" if value is None else str(value))
                 ttk.Entry(frame, textvariable=var, width=40).grid(row=row * 2, column=1, sticky="w")
@@ -2292,6 +2730,40 @@ class ScraperApp(tk.Tk):
         key = self._options_provider_key or self.current_provider_key()
         self._log("已保存数据源参数（%s）：%s" % (key, list(self.app_config.provider_options.get(key, {}).keys()) or "无"))
         self.var_status.set("数据源参数已保存")
+
+    def import_browser_cookies(self) -> None:
+        """从本机 Edge/Chrome 读取当前数据源所需 Cookie，并自动匹配 User-Agent。"""
+        key = getattr(self, "_options_provider_key", "")
+        domain = BROWSER_COOKIE_DOMAINS.get(key)
+        if not domain:
+            return
+        try:
+            bundle = load_browser_cookies(domain)
+        except Exception as exc:  # noqa: BLE001
+            self.var_opt_hint.set("从浏览器读取 Cookie 失败：%s" % exc)
+            messagebox.showwarning("从浏览器读取 Cookie", str(exc))
+            return
+
+        option_vars = getattr(self, "_option_vars", {})
+        if "cookie" in option_vars:
+            option_vars["cookie"][1].set(bundle.cookie_header)
+        if "user_agent" in option_vars:
+            option_vars["user_agent"][1].set(bundle.user_agent)
+        self._collect_provider_options()
+
+        key_names = "、".join(bundle.names)
+        detail = (
+            "已从 %s（%s）读取 %d 个 Cookie（%s），并自动匹配 User-Agent。"
+            % (bundle.browser, bundle.profile, bundle.count, key_names)
+        )
+        if self._busy:
+            self.var_opt_hint.set(detail + " 任务运行中，请结束后点击“保存数据源参数”。")
+            messagebox.showinfo("从浏览器读取 Cookie", detail + " 请任务结束后点击“保存数据源参数”。")
+            return
+        self._save_config()
+        self.var_opt_hint.set(detail + " 参数已保存，可直接重试刮削。")
+        self._log("已从浏览器导入 Cookie（%s / %s / %s）" % (bundle.browser, bundle.profile, key))
+        self.var_status.set("浏览器 Cookie 已导入并保存")
 
     def _populate_provider_tab(self) -> None:
         """按当前注册表刷新数据源列表、能力、健康状态与插件加载错误。"""
@@ -2735,16 +3207,209 @@ class ScraperApp(tk.Tk):
             self.var_library_info.set("批次撤销失败：%s" % exc)
 
     # ------------------------------------------------------------------ 设置
+    def _select_settings_category(self, key: str) -> None:
+        """切换设置分类，只控制页面可见性并回到顶部。"""
+        pages = getattr(self, "_settings_pages", {})
+        page = pages.get(key)
+        if page is None:
+            return
+        for other in pages.values():
+            if other is not page:
+                other.pack_forget()
+        page.pack(fill="both", expand=True)
+        try:
+            self.settings_scroller.canvas.yview_moveto(0.0)
+            self.settings_scroller.canvas.configure(scrollregion=(0, 0, 1, 1))
+            self.update_idletasks()
+        except (tk.TclError, AttributeError):
+            pass
+
     def _build_settings_tab(self) -> None:
-        tab = self.tab_settings
-        lib_frame = ttk.LabelFrame(tab, text="资料库与扫描路径", padding=(10, 8))
-        lib_frame.pack(fill="x")
+        outer = tk.Frame(self.tab_settings, bg=ui_theme.PAGE_BG, highlightthickness=0, bd=0)
+        outer.pack(fill="both", expand=True)
+
+        bottom = ttk.Frame(outer, style="Chrome.TFrame", padding=(20, 10))
+        bottom.pack(side="bottom", fill="x")
+        ttk.Label(
+            bottom, text="设置保存在当前配置方案中 · 任务数据库：data\\tasks.db",
+            style="Muted.TLabel",
+        ).pack(side="left")
+        self.btn_save_settings = ttk.Button(
+            bottom, text="保存设置", command=self.save_settings, style="Primary.TButton")
+        self.btn_save_settings.pack(side="right")
+
+        header = tk.Frame(outer, bg=ui_theme.PAGE_BG)
+        header.pack(fill="x", padx=22, pady=(16, 10))
+        tk.Label(header, text="设置", bg=ui_theme.PAGE_BG, fg=ui_theme.TEXT,
+                 font=(ui_theme.FONT, 20, "bold")).pack(anchor="w")
+        tk.Label(header, text="集中管理 ScraperCraft 的目录、翻译和整理规则",
+                 bg=ui_theme.PAGE_BG, fg=ui_theme.MUTED,
+                 font=(ui_theme.FONT, 10)).pack(anchor="w", pady=(2, 0))
+
+        body = tk.Frame(outer, bg=ui_theme.PAGE_BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(0, 12))
+        nav_card = ui_theme.RoundedCard(
+            body, bg=ui_theme.SURFACE, radius=12, padx=8, pady=10,
+            outer_bg=ui_theme.PAGE_BG, border=ui_theme.CARD_BORDER)
+        nav_card.configure(width=218)
+        nav_card.pack_propagate(False)
+        nav_card.pack(side="left", fill="y")
+        self.settings_nav = ui_theme.SettingsNavigation(
+            nav_card.body, command=self._select_settings_category)
+        self.settings_nav.pack(fill="both", expand=True)
+
+        content = tk.Frame(body, bg=ui_theme.PAGE_BG)
+        content.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        self.settings_scroller = ui_theme.ScrollableFrame(content, bg=ui_theme.PAGE_BG)
+        self.settings_scroller.pack(fill="both", expand=True)
+        self._settings_pages: Dict[str, tk.Frame] = {}
+
+        categories = (
+            ("library", "资料库与扫描", "扫描目录、输出位置与跳过规则", "\uE8B7"),
+            ("translation", "翻译与模型", "翻译引擎、模型、API 与验证", "\uE8D4"),
+            ("nfo", "NFO 与命名", "NFO 内容过滤、视频命名与源目录清理", "\uE8A5"),
+            ("poster", "Poster 与水印", "海报裁切、分辨率角标与关键词水印", "\uEB9F"),
+            ("network", "网络与缓存", "代理、请求节奏、Cookie 与本地缓存", "\uE774"),
+            ("multi", "多数据源", "并行搜索、字段合并、匹配评分与优先级", "\uE8FD"),
+            ("emby", "Emby 与备份", "Emby 联动、数据库备份与恢复", "\uE80F"),
+        )
+        for key, title, subtitle, glyph in categories:
+            self.settings_nav.add_item(key, title, glyph)
+            page = tk.Frame(self.settings_scroller.body, bg=ui_theme.PAGE_BG)
+            self._settings_pages[key] = page
+            tk.Label(page, text=title, bg=ui_theme.PAGE_BG, fg=ui_theme.TEXT,
+                     font=(ui_theme.FONT, 15, "bold")).pack(anchor="w", pady=(2, 0))
+            tk.Label(page, text=subtitle, bg=ui_theme.PAGE_BG, fg=ui_theme.MUTED,
+                     font=(ui_theme.FONT, 10)).pack(anchor="w", pady=(2, 12))
+
+        def make_card(parent, title):
+            card = ui_theme.RoundedCard(
+                parent, bg=ui_theme.SURFACE, radius=12, padx=17, pady=14,
+                outer_bg=ui_theme.PAGE_BG, border=ui_theme.CARD_BORDER)
+            card.pack(fill="x", pady=(0, 12))
+            tk.Label(card.body, text=title, bg=ui_theme.SURFACE, fg=ui_theme.TEXT,
+                     font=(ui_theme.FONT, 11, "bold"), justify="left",
+                     wraplength=520).pack(anchor="w", pady=(0, 10))
+            frame = ttk.Frame(card.body, style="Surface.TFrame")
+            frame.pack(fill="both", expand=True)
+            return frame
+
+        def check_row(parent, text, variable, description=""):
+            frame = ttk.Frame(parent, style="Surface.TFrame")
+            ui_theme.FluentCheckbutton(frame, text=text, variable=variable,
+                            style="Surface.TCheckbutton").pack(anchor="w")
+            if description:
+                tk.Label(frame, text=description, bg=ui_theme.SURFACE, fg=ui_theme.MUTED,
+                         font=(ui_theme.FONT, 9), justify="left", wraplength=500).pack(
+                             anchor="w", padx=(23, 0), pady=(0, 2))
+            return frame
+
+        self.settings_nav.select("library")
+
+        tab = self._settings_pages["translation"]
+        tr_frame = make_card(
+            tab, "翻译服务（默认关闭；API 引擎不翻译演员名、番号与文件名）")
+        tr_frame.columnconfigure(1, weight=1)
+        tr_frame.columnconfigure(3, weight=1)
+        ui_theme.FluentCheckbutton(tr_frame, text="启用内容翻译", variable=self.var_tr_enabled,
+                        style="Surface.TCheckbutton").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+        ttk.Label(tr_frame, text="翻译引擎").grid(row=1, column=0, sticky="e", pady=5)
+        self.cmb_tr_engine = ttk.Combobox(
+            tr_frame, textvariable=self.var_tr_engine, state="readonly",
+            values=(TR_ENGINE_LOCAL, TR_ENGINE_LLM, TR_ENGINE_API), width=18)
+        self.cmb_tr_engine.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=5)
+        self.cmb_tr_engine.bind("<<ComboboxSelected>>", self._on_tr_engine_changed)
+        ttk.Label(tr_frame, text="目标语言").grid(row=1, column=2, sticky="e", pady=5)
+        self.cmb_tr_target = ttk.Combobox(
+            tr_frame, textvariable=self.var_tr_target, state="readonly",
+            values=("zh-CN", "zh-TW", "ja", "en"), width=10)
+        self.cmb_tr_target.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=5)
+
+        ttk.Label(tr_frame, text="翻译字段（离线 / LLM）").grid(
+            row=2, column=0, sticky="e", pady=5)
+        field_wrap = ttk.Frame(tr_frame, style="Surface.TFrame")
+        field_wrap.grid(row=2, column=1, columnspan=3, sticky="w", padx=(8, 0), pady=5)
+        for field_name in TRANSLATION_FIELDS:
+            ui_theme.FluentCheckbutton(
+                field_wrap, text=TR_FIELD_LABELS[field_name],
+                variable=self.var_tr_fields[field_name],
+                command=(self._on_tr_plot_field_toggled if field_name == "plot" else None),
+                style="Surface.TCheckbutton").pack(side="left", padx=(0, 12))
+
+        ttk.Label(tr_frame, text="提示词（仅 LLM）").grid(row=3, column=0, sticky="ne", pady=5)
+        self.txt_tr_prompt = tk.Text(tr_frame, height=3, width=36, wrap="word",
+                                     font=(ui_theme.FONT, 10))
+        ui_theme.style_text(self.txt_tr_prompt)
+        self.txt_tr_prompt.insert("1.0", self.var_tr_prompt.get())
+        self.txt_tr_prompt.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=5)
+
+        ttk.Label(tr_frame, text="API 地址").grid(row=4, column=0, sticky="e", pady=5)
+        ttk.Entry(tr_frame, textvariable=self.var_tr_api_url, width=12).grid(
+            row=4, column=1, sticky="ew", padx=(8, 18), pady=5)
+        ttk.Label(tr_frame, text="API Key").grid(row=4, column=2, sticky="e", pady=5)
+        ttk.Entry(tr_frame, textvariable=self.var_tr_api_key, width=12, show="*").grid(
+            row=4, column=3, sticky="ew", padx=(8, 0), pady=5)
+
+        ttk.Label(tr_frame, text="模型名（LLM）").grid(row=5, column=0, sticky="e", pady=5)
+        ttk.Entry(tr_frame, textvariable=self.var_tr_model, width=12).grid(
+            row=5, column=1, sticky="ew", padx=(8, 18), pady=5)
+        ttk.Label(tr_frame, text="源语言（API）").grid(row=5, column=2, sticky="e", pady=5)
+        self.cmb_tr_source_lang = ttk.Combobox(
+            tr_frame, textvariable=self.var_tr_source_lang, state="readonly",
+            values=tuple(k for k, _ in TR_SOURCE_LANG_OPTIONS), width=12)
+        self.cmb_tr_source_lang.grid(row=5, column=3, sticky="ew", padx=(8, 0), pady=5)
+
+        ttk.Label(tr_frame, text="翻译范围（API）").grid(row=6, column=0, sticky="e", pady=5)
+        self.cmb_tr_scope = ttk.Combobox(
+            tr_frame, textvariable=self.var_tr_scope, state="readonly",
+            values=tuple(k for k, _ in TR_SCOPE_OPTIONS), width=12)
+        self.cmb_tr_scope.grid(row=6, column=1, sticky="ew", padx=(8, 18), pady=5)
+        self.cmb_tr_scope.bind("<<ComboboxSelected>>", self._on_tr_scope_changed)
+        ttk.Label(tr_frame, text="API 超时（秒）").grid(row=6, column=2, sticky="e", pady=5)
+        ttk.Entry(tr_frame, textvariable=self.var_tr_timeout, width=12).grid(
+            row=6, column=3, sticky="ew", padx=(8, 0), pady=5)
+
+        api_wrap = ttk.Frame(tr_frame, style="Surface.TFrame")
+        api_wrap.grid(row=7, column=0, columnspan=4, sticky="w", pady=(6, 2))
+        ui_theme.FluentCheckbutton(api_wrap, text="日本 JAV 翻译", variable=self.var_tr_jav,
+                        style="Surface.TCheckbutton").pack(side="left")
+        ui_theme.FluentCheckbutton(api_wrap, text="欧美成人影片翻译", variable=self.var_tr_western,
+                        style="Surface.TCheckbutton").pack(side="left", padx=(16, 0))
+        ui_theme.FluentCheckbutton(api_wrap, text="强制重新翻译", variable=self.var_tr_force,
+                        style="Surface.TCheckbutton").pack(side="left", padx=(16, 0))
+
+        tr_actions = ttk.Frame(tr_frame, style="Surface.TFrame")
+        tr_actions.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        self.btn_tr_download = ttk.Button(tr_actions, text="下载离线翻译模型", command=self.download_translation_model)
+        self.btn_tr_download.pack(side="left")
+        ttk.Button(tr_actions, text="验证元数据翻译", command=self.verify_translation).pack(side="left", padx=(8, 0))
+        ttk.Label(tr_frame, textvariable=self.var_tr_status, foreground=ui_theme.MUTED,
+                  wraplength=520, justify="left").grid(
+            row=9, column=0, columnspan=4, sticky="w", pady=(0, 3))
+        ttk.Label(
+            tr_frame,
+            text="本地翻译 API：译文写入独立字段（title_cn / overview_cn），原始标题与简介保留；"
+                 "演员名、别名、番号、片商原样保留；失败自动回退原文，不阻塞刮削。离线 / LLM 引擎行为不变。\n"
+                 "「翻译范围（API）」与上方「简介」字段联动：勾选「简介」= 标题和简介（勾选即翻译简介）；"
+                 "取消「简介」= 仅翻译标题。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=10, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(
+            tr_frame,
+            text="API 地址默认 %s；API Key 仅保存到本机 config.json" % DEFAULT_TRANSLATOR_API_URL,
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=11, column=0, columnspan=4, sticky="w", pady=(3, 0))
+
+        tab = self._settings_pages["library"]
+        lib_frame = make_card(tab, "资料库与扫描路径")
         lib_frame.columnconfigure(1, weight=1)
 
         ttk.Label(lib_frame, text="待扫描源目录（可添加多个）").grid(row=0, column=0, sticky="nw", pady=(0, 2))
         src_wrap = ttk.Frame(lib_frame)
         src_wrap.grid(row=0, column=1, sticky="ew", pady=(0, 6))
         self.lb_sources = tk.Listbox(src_wrap, height=4, selectmode="extended")
+        ui_theme.style_listbox(self.lb_sources)
         src_scroll = ttk.Scrollbar(src_wrap, orient="vertical", command=self.lb_sources.yview)
         self.lb_sources.configure(yscrollcommand=src_scroll.set)
         self.lb_sources.pack(side="left", fill="both", expand=True)
@@ -2758,6 +3423,7 @@ class ScraperApp(tk.Tk):
         ex_wrap = ttk.Frame(lib_frame)
         ex_wrap.grid(row=1, column=1, sticky="ew", pady=(4, 6))
         self.lb_excludes = tk.Listbox(ex_wrap, height=3, selectmode="extended")
+        ui_theme.style_listbox(self.lb_excludes)
         ex_scroll = ttk.Scrollbar(ex_wrap, orient="vertical", command=self.lb_excludes.yview)
         self.lb_excludes.configure(yscrollcommand=ex_scroll.set)
         self.lb_excludes.pack(side="left", fill="both", expand=True)
@@ -2771,146 +3437,235 @@ class ScraperApp(tk.Tk):
         out_wrap = ttk.Frame(lib_frame)
         out_wrap.grid(row=2, column=1, sticky="ew", pady=(6, 2))
         out_wrap.columnconfigure(0, weight=1)
-        self.ent_output = ttk.Entry(out_wrap, textvariable=self.var_output)
+        self.ent_output = ttk.Entry(out_wrap, textvariable=self.var_output, width=12)
         self.ent_output.grid(row=0, column=0, sticky="ew")
         ttk.Button(out_wrap, text="浏览…", command=self.choose_output_dir).grid(row=0, column=1, padx=(6, 0))
 
-        ttk.Checkbutton(lib_frame, text="递归扫描子目录", variable=self.var_recursive).grid(
-            row=3, column=1, sticky="w", pady=(4, 2))
-        ttk.Checkbutton(
-            lib_frame,
-            text="源目录中已有 NFO 的影片自动跳过（视为已完成）；取消勾选则忽略源目录 NFO，仅按任务库判断是否跳过",
-            variable=self.var_skip_nfo,
-        ).grid(row=4, column=1, sticky="w", pady=(2, 0))
-        ttk.Checkbutton(
-            lib_frame,
-            text="写入 NFO 时附带 <lockdata>true</lockdata>（防止 Emby 用在线元数据覆盖本地抓取结果）",
-            variable=self.var_lock_nfo,
-        ).grid(row=5, column=1, sticky="w", pady=(2, 0))
+        check_row(lib_frame, "递归扫描子目录", self.var_recursive).grid(
+            row=3, column=1, sticky="w", pady=(5, 2))
+        check_row(
+            lib_frame, "源目录中已有 NFO 时自动跳过", self.var_skip_nfo,
+            "取消勾选后仅按任务库判断是否跳过。",
+        ).grid(row=4, column=1, sticky="w", pady=2)
+        check_row(
+            lib_frame, "写入 NFO 时锁定元数据", self.var_lock_nfo,
+            "锁定 NFO，防止 Emby 覆盖本地元数据。",
+        ).grid(row=5, column=1, sticky="w", pady=2)
         ttk.Label(
             lib_frame,
-            text="支持格式：MKV / MP4 / AVI / WMV / MOV / TS / M4V 等。目录结构：<输出目录>\\<第一主演>\\<影片标题>\\<原视频文件名 + movie.nfo + poster.jpg + fanart.jpg + thumb.jpg>。",
-            foreground="#666", wraplength=1050, justify="left",
+            text="支持格式：MKV / MP4 / AVI / WMV / MOV / TS / M4V 等。目录结构：<输出目录>\\<第一主演>\\<番号 演员名>\\<番号 + 水印后缀 + movie.nfo + poster.jpg + fanart.jpg + thumb.jpg>。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
         ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        net_frame = ttk.LabelFrame(tab, text="网络与数据源设置（所有数据源共用）", padding=(10, 8))
-        net_frame.pack(fill="x", pady=(10, 0))
-        ttk.Label(net_frame, text="代理(可选)").grid(row=0, column=0, sticky="w")
-        ttk.Entry(net_frame, textvariable=self.var_proxy, width=24).grid(row=0, column=1, padx=(4, 12))
-        ttk.Label(net_frame, text="请求间隔(秒)").grid(row=0, column=2, sticky="w")
-        ttk.Entry(net_frame, textvariable=self.var_interval, width=6).grid(row=0, column=3, padx=(4, 12))
-        ttk.Label(net_frame, text="超时(秒)").grid(row=0, column=4, sticky="w")
-        ttk.Entry(net_frame, textvariable=self.var_timeout, width=6).grid(row=0, column=5, padx=(4, 12))
-        ttk.Label(net_frame, text="Cookie(可选)").grid(row=0, column=6, sticky="w")
-        ttk.Entry(net_frame, textvariable=self.var_cookie, width=30).grid(row=0, column=7, padx=(4, 0), sticky="ew")
-        net_frame.columnconfigure(7, weight=1)
+        tab = self._settings_pages["nfo"]
+        nfo_frame = make_card(tab, "NFO 内容过滤（开启后不写入 movie.nfo；默认关闭）")
+        nfo_frame.columnconfigure(1, weight=1)
+        check_row(
+            nfo_frame, "不写入导演 <director>", self.var_nfo_filter_directors,
+            "剧情片 / 影视资料库请保持关闭；开启后 NFO 不写入导演字段。",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        check_row(
+            nfo_frame, "不写入男演员", self.var_nfo_filter_male_actors,
+            "依据数据源返回的性别信息（ThePornDB / JavDB / JavBus 等）排除男性演员；无性别信息者保守保留。",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        ttk.Label(nfo_frame, text="补充男演员名单（可选）", width=18, anchor="e").grid(
+            row=2, column=0, sticky="e", pady=(2, 0))
+        ttk.Entry(nfo_frame, textvariable=self.var_nfo_filter_male_names, width=28).grid(
+            row=2, column=1, sticky="ew", pady=(2, 0))
+        ttk.Label(
+            nfo_frame,
+            text="补充名单用逗号 / 分号 / 换行分隔（如 Cash, Mick Blue），用于数据源未提供性别信息或旧片补刮；"
+                 "过滤同时作用于 NFO 预览、手动编辑 NFO、整理目录命名（不会把男演员当作第一主演）与作品库。\n"
+                 "已写入磁盘的旧 movie.nfo 不会自动改写：需重新刮削或手动编辑保存后生效。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        rename_frame = make_card(tab, "整理命名与源目录清理（重命名默认开启；自动清理默认关闭）")
+        rename_frame.columnconfigure(1, weight=1)
+        check_row(
+            rename_frame, "整理时按番号重命名视频", self.var_rename_by_number,
+            "去掉番号前的前缀（如 www.98***.com@），番号后追加水印后缀：破解 -U、中文字幕 -C、LTX -LTX；同时命中为 -U-C-LTX。",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        check_row(
+            rename_frame, "整理成功后清理源目录中的杂项文件", self.var_source_cleanup,
+            "匹配关键词的文件移入程序回收站 data\\auto_deleted\\<时间>\\（可恢复）；默认跳过视频，字幕 / NFO / poster.jpg / fanart.jpg / thumb.jpg 始终跳过。",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        check_row(
+            rename_frame, "同时清理匹配关键词的视频文件", self.var_source_cleanup_include_videos,
+            "默认关闭；开启后命中关键词的视频才移入回收站，当前整理影片、同名字幕与同批次其他待整理影片始终保护。",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", padx=(24, 0), pady=(0, 2))
+        ttk.Label(rename_frame, text="清理关键词", width=14, anchor="e").grid(
+            row=3, column=0, sticky="e", pady=(2, 0))
+        ttk.Entry(rename_frame, textvariable=self.var_source_cleanup_keywords, width=28).grid(
+            row=3, column=1, sticky="ew", pady=(2, 0))
+        ttk.Label(
+            rename_frame,
+            text="清理关键词用逗号 / 分号 / 换行分隔，文件名包含任一关键词即匹配（不区分大小写）；仅在影片整理成功后扫描该影片所在源目录的顶层文件；"
+                 "失败 / 跳过 / 取消的任务不删除也不移动任何源文件；同名字幕随视频重命名（如 ABC-123.zh.ass → ABC-123-U-C.zh.ass）。\n"
+                 "开启「同时清理匹配关键词的视频文件」后，只有文件名命中关键词的视频才会移入回收站，未命中关键词的视频不受影响；未开启时视频一律跳过（仅清理广告、文本、种子、网址等杂项）。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        tab = self._settings_pages["poster"]
+        wm_frame = make_card(tab, "Poster 裁切与水印")
+        wm_frame.columnconfigure(1, weight=1)
+
+        check_row(
+            wm_frame, "自动从海报右侧按 2:3 裁切", self.var_crop_from_fanart,
+            "默认关闭并保留原图；开启后生成 poster.jpg，不修改 fanart.jpg。",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        check_row(
+            wm_frame, "右下角显示分辨率角标", self.var_watermark_resolution,
+            "按影片实际分辨率添加 4K / 1080P / 720P / 480P，默认关闭；依赖可选 ffprobe。",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        for row_idx, (label_text, var) in enumerate((
+            ("LTX 关键词", self.var_wm_ltx_keywords),
+            ("破解关键词", self.var_wm_crack_keywords),
+            ("中字关键词", self.var_wm_subtitle_keywords),
+        ), start=2):
+            ttk.Label(wm_frame, text=label_text, width=14, anchor="e").grid(
+                row=row_idx, column=0, sticky="e", pady=(2, 0))
+            ttk.Entry(wm_frame, textvariable=var, width=28).grid(
+                row=row_idx, column=1, sticky="ew", pady=(2, 0))
+        ttk.Label(
+            wm_frame,
+            text="关键词用逗号 / 分号 / 换行分隔，命中文件名则在海报右上角添加对应水印（LTX / 破解 / 中文字幕）；"
+                 "与现有文件名标记、同名字幕检测叠加兼容，留空则该组不新增标签。\n"
+                 "Poster 默认使用数据源原始海报；自动效果不理想时可在封面预览区点击图片，拖动裁切框并选择比例，"
+                 "保存后自动生成最终 Poster（手工裁切优先于自动裁切，水印按最终裁切结果重绘不叠加）。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        tab = self._settings_pages["network"]
+        net_frame = make_card(tab, "网络与数据源设置（所有数据源共用）")
+        net_frame.columnconfigure(1, weight=1)
+        net_frame.columnconfigure(3, weight=1)
+        ttk.Label(net_frame, text="代理（可选）").grid(row=0, column=0, sticky="e", pady=5)
+        ttk.Entry(net_frame, textvariable=self.var_proxy).grid(
+            row=0, column=1, padx=(8, 18), pady=5, sticky="ew")
+        ttk.Label(net_frame, text="请求间隔（秒）").grid(row=0, column=2, sticky="e", pady=5)
+        ttk.Entry(net_frame, textvariable=self.var_interval).grid(
+            row=0, column=3, padx=(8, 0), pady=5, sticky="ew")
+        ttk.Label(net_frame, text="超时（秒）").grid(row=1, column=0, sticky="e", pady=5)
+        ttk.Entry(net_frame, textvariable=self.var_timeout).grid(
+            row=1, column=1, padx=(8, 18), pady=5, sticky="ew")
+        ttk.Label(net_frame, text="Cookie（可选）").grid(row=1, column=2, sticky="e", pady=5)
+        ttk.Entry(net_frame, textvariable=self.var_cookie).grid(
+            row=1, column=3, padx=(8, 0), pady=5, sticky="ew")
         ttk.Label(
             net_frame,
-            text="遇到访问受限 / 验证码时：请稍后再试、调大请求间隔或配置代理/Cookie；程序不会绕过验证。",
-            foreground="#666",
-        ).grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+            text="遇到访问受限 / 验证码时：请稍后再试、调大请求间隔或配置代理 / Cookie；程序不会绕过验证。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(5, 0))
 
-        cache_frame = ttk.LabelFrame(tab, text="搜索 / 详情缓存（减少重复请求，降低触发网站限流的概率）", padding=(10, 8))
-        cache_frame.pack(fill="x", pady=(10, 0))
-        ttk.Checkbutton(cache_frame, text="启用本地缓存（搜索结果与影片详情）",
-                        variable=self.var_cache_enabled).grid(row=0, column=0, sticky="w")
-        ttk.Label(cache_frame, text="有效期(小时)").grid(row=0, column=1, sticky="w", padx=(16, 0))
-        ttk.Entry(cache_frame, textvariable=self.var_cache_ttl, width=6).grid(row=0, column=2, padx=(4, 10))
-        ttk.Button(cache_frame, text="清空缓存", command=self.clear_result_cache).grid(row=0, column=3, sticky="w")
-        ttk.Label(cache_frame, textvariable=self.var_cache_info, foreground="#666").grid(
-            row=0, column=4, sticky="w", padx=(12, 0))
+        cache_frame = make_card(tab, "搜索 / 详情缓存（减少重复请求，降低触发网站限流的概率）")
+        ui_theme.FluentCheckbutton(cache_frame, text="启用本地缓存（搜索结果与影片详情）",
+                        variable=self.var_cache_enabled, style="Surface.TCheckbutton").grid(
+                            row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(cache_frame, text="有效期（小时）").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(cache_frame, textvariable=self.var_cache_ttl, width=8).grid(
+            row=1, column=1, padx=(6, 12), pady=(6, 0), sticky="w")
+        ttk.Button(cache_frame, text="清空缓存", command=self.clear_result_cache).grid(
+            row=1, column=2, sticky="w", pady=(6, 0))
+        ttk.Label(cache_frame, textvariable=self.var_cache_info, foreground=ui_theme.MUTED,
+                  wraplength=500, justify="left").grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(5, 0))
         ttk.Label(
             cache_frame,
             text="缓存位于 data\\cache：同一片名在扫描、重试、预览时不再重复请求数据源；修改后点击“保存设置”生效。",
-            foreground="#666",
-        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
-        multi_frame = ttk.LabelFrame(
-            tab, text="多数据源与匹配评分（v0.8.0；默认关闭，关闭时行为与单源版本一致）", padding=(10, 8))
-        multi_frame.pack(fill="x", pady=(10, 0))
-        ttk.Checkbutton(
-            multi_frame,
-            text="启用多源并行搜索 / 字段级合并 / 可解释匹配评分（未配置密钥的数据源会明确失败并隔离，不影响其他源）",
-            variable=self.var_multi_enabled,
-        ).grid(row=0, column=0, columnspan=10, sticky="w")
-        ttk.Label(multi_frame, text="并发上限").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Entry(multi_frame, textvariable=self.var_multi_concurrency, width=5).grid(
-            row=1, column=1, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(multi_frame, text="单源超时(秒)").grid(row=1, column=2, sticky="w", pady=(4, 0))
-        ttk.Entry(multi_frame, textvariable=self.var_multi_timeout, width=6).grid(
-            row=1, column=3, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(multi_frame, text="重试次数").grid(row=1, column=4, sticky="w", pady=(4, 0))
-        ttk.Entry(multi_frame, textvariable=self.var_multi_retries, width=5).grid(
-            row=1, column=5, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(multi_frame, text="自动确认阈值").grid(row=1, column=6, sticky="w", pady=(4, 0))
-        self.ent_match_auto = ttk.Entry(multi_frame, textvariable=self.var_match_auto, width=5)
-        self.ent_match_auto.grid(row=1, column=7, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(multi_frame, text="人工确认阈值").grid(row=1, column=8, sticky="w", pady=(4, 0))
-        self.ent_match_confirm = ttk.Entry(multi_frame, textvariable=self.var_match_confirm, width=5)
-        self.ent_match_confirm.grid(row=1, column=9, sticky="w", padx=(4, 0), pady=(4, 0))
-        ttk.Label(multi_frame, text="评分权重").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        tab = self._settings_pages["multi"]
+        multi_frame = make_card(tab, "多数据源与匹配评分（默认关闭，关闭时行为与单源版本一致）")
+        multi_frame.columnconfigure(1, weight=1)
+        multi_frame.columnconfigure(3, weight=1)
+        check_row(
+            multi_frame, "启用多源并行搜索、字段级合并与匹配评分", self.var_multi_enabled,
+            "未配置密钥的数据源会明确失败并被隔离，不影响其他数据源。",
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(multi_frame, text="并发上限").grid(row=1, column=0, sticky="e", pady=5)
+        ttk.Entry(multi_frame, textvariable=self.var_multi_concurrency).grid(
+            row=1, column=1, sticky="ew", padx=(8, 18), pady=5)
+        ttk.Label(multi_frame, text="单源超时（秒）").grid(row=1, column=2, sticky="e", pady=5)
+        ttk.Entry(multi_frame, textvariable=self.var_multi_timeout).grid(
+            row=1, column=3, sticky="ew", padx=(8, 0), pady=5)
+        ttk.Label(multi_frame, text="重试次数").grid(row=2, column=0, sticky="e", pady=5)
+        ttk.Entry(multi_frame, textvariable=self.var_multi_retries).grid(
+            row=2, column=1, sticky="ew", padx=(8, 18), pady=5)
+        ttk.Label(multi_frame, text="自动确认阈值").grid(row=2, column=2, sticky="e", pady=5)
+        self.ent_match_auto = ttk.Entry(multi_frame, textvariable=self.var_match_auto)
+        self.ent_match_auto.grid(row=2, column=3, sticky="ew", padx=(8, 0), pady=5)
+        ttk.Label(multi_frame, text="人工确认阈值").grid(row=3, column=0, sticky="e", pady=5)
+        self.ent_match_confirm = ttk.Entry(multi_frame, textvariable=self.var_match_confirm)
+        self.ent_match_confirm.grid(row=3, column=1, sticky="ew", padx=(8, 18), pady=5)
+
+        ttk.Label(multi_frame, text="评分权重").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        weight_wrap = ttk.Frame(multi_frame, style="Surface.TFrame")
+        weight_wrap.grid(row=4, column=1, columnspan=3, sticky="w", pady=(8, 0))
         self._weight_widgets: Dict[str, Any] = {}
-        for i, (wname, wlabel) in enumerate((
+        for wname, wlabel in (
                 ("number", "番号"), ("title", "标题"), ("release_date", "日期"),
-                ("actors", "演员"), ("studio", "片商"), ("runtime", "时长"))):
-            cell = ttk.Frame(multi_frame)
-            cell.grid(row=2, column=1 + i, sticky="w", padx=(4, 6), pady=(6, 0))
+                ("actors", "演员"), ("studio", "片商"), ("runtime", "时长")):
+            cell = ttk.Frame(weight_wrap, style="Surface.TFrame")
+            cell.pack(side="left", padx=(0, 4))
             ttk.Label(cell, text=wlabel).pack(side="left")
-            ent = ttk.Entry(cell, textvariable=self.var_match_weights[wname], width=5)
-            ent.pack(side="left", padx=(2, 0))
+            ent = ttk.Entry(cell, textvariable=self.var_match_weights[wname], width=3)
+            ent.pack(side="left", padx=(3, 0))
             self._weight_widgets[wname] = ent
         ttk.Label(
             multi_frame,
-            text="默认权重 55/15/10/10/5/5，阈值 90/70；缺失字段不计分、证据不足（可评估权重 < 70）与番号冲突一律不自动确认。",
-            foreground="#666",
-        ).grid(row=3, column=0, columnspan=10, sticky="w", pady=(2, 0))
-        prio_wrap = ttk.Frame(multi_frame)
-        prio_wrap.grid(row=4, column=0, columnspan=10, sticky="w", pady=(6, 0))
-        ttk.Label(prio_wrap, text="多源优先级（高 → 低）").pack(side="left", anchor="n")
-        self.lb_multi_priority = tk.Listbox(prio_wrap, height=3, width=26, exportselection=False)
-        self.lb_multi_priority.pack(side="left", padx=(6, 6))
-        pbtn = ttk.Frame(prio_wrap)
-        pbtn.pack(side="left", anchor="n")
-        ttk.Button(pbtn, text="上移", width=8, command=lambda: self._move_multi_priority(-1)).pack(fill="x")
-        ttk.Button(pbtn, text="下移", width=8, command=lambda: self._move_multi_priority(1)).pack(fill="x", pady=(3, 0))
-        ttk.Label(prio_wrap, text="留空/全部列出：按此顺序合并字段（靠前优先）；未配置密钥的源会单独失败不影响其他源。",
-                  foreground="#666").pack(side="left", padx=(6, 0))
+            text="默认权重 55/15/10/10/5/5，阈值 90/70；番号完全一致视为强身份匹配会自动采用并跨源互补（不要求高权重）；其余情况证据不足或番号冲突进入人工确认。",
+            foreground=ui_theme.MUTED, wraplength=520, justify="left",
+        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
-        db_frame = ttk.LabelFrame(tab, text="数据库备份与恢复（迁移/恢复前自动备份）", padding=(10, 6))
-        db_frame.pack(fill="x", pady=(8, 0))
-        self.btn_backup_now = ttk.Button(db_frame, text="立即备份", command=self.backup_database_now)
+        prio_wrap = ttk.Frame(multi_frame, style="Surface.TFrame")
+        prio_wrap.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        prio_wrap.columnconfigure(0, weight=1)
+        ttk.Label(prio_wrap, text="参与多源的数据源（勾选启用，顺序为互补优先级）").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 5))
+        self.lb_multi_priority = tk.Listbox(prio_wrap, height=4, width=24, exportselection=False)
+        ui_theme.style_listbox(self.lb_multi_priority)
+        self.lb_multi_priority.grid(row=1, column=0, sticky="ew")
+        pbtn = ttk.Frame(prio_wrap, style="Surface.TFrame")
+        pbtn.grid(row=1, column=1, sticky="n", padx=(8, 0))
+        ttk.Button(pbtn, text="启用/停用", width=10, command=self._toggle_multi_priority).pack(fill="x")
+        ttk.Button(pbtn, text="上移", width=10, command=lambda: self._move_multi_priority(-1)).pack(fill="x", pady=(3, 0))
+        ttk.Button(pbtn, text="下移", width=10, command=lambda: self._move_multi_priority(1)).pack(fill="x", pady=(3, 0))
+        ttk.Label(prio_wrap, text="☑ 参与搜索与字段互补合并（靠前优先，缺字段向后找）；☐ 不请求也不参与合并。",
+                  foreground=ui_theme.MUTED, justify="left", wraplength=500).grid(
+                      row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+
+        tab = self._settings_pages["emby"]
+        db_frame = make_card(tab, "数据库备份与恢复（迁移 / 恢复前自动备份）")
+        db_actions = ttk.Frame(db_frame, style="Surface.TFrame")
+        db_actions.pack(anchor="w")
+        self.btn_backup_now = ttk.Button(db_actions, text="立即备份", command=self.backup_database_now)
         self.btn_backup_now.pack(side="left")
-        self.btn_restore_backup = ttk.Button(db_frame, text="从备份恢复…", command=self.restore_database_from_backup)
-        self.btn_restore_backup.pack(side="left", padx=6)
-        ttk.Label(db_frame, textvariable=self.var_backup_info, foreground="#555").pack(side="left", padx=(8, 0))
+        self.btn_restore_backup = ttk.Button(db_actions, text="从备份恢复…", command=self.restore_database_from_backup)
+        self.btn_restore_backup.pack(side="left", padx=(8, 0))
+        ttk.Label(db_frame, textvariable=self.var_backup_info, foreground=ui_theme.MUTED,
+                  wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
 
-        emby_frame = ttk.LabelFrame(tab, text="可选 Emby 联动（仅 HTTP API 刷新，不访问 Emby 数据库；默认关闭）", padding=(10, 6))
-        emby_frame.pack(fill="x", pady=(8, 0))
-        ttk.Checkbutton(emby_frame, text="启用 Emby 联动", variable=self.var_emby_enabled).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(emby_frame, text="整理成功后刷新媒体库", variable=self.var_emby_refresh).grid(row=0, column=1, columnspan=3, sticky="w", padx=(12, 0))
-        ttk.Label(emby_frame, text="地址").grid(row=1, column=0, sticky="e", pady=(4, 0))
-        self.ent_emby_url = ttk.Entry(emby_frame, textvariable=self.var_emby_url, width=34)
-        self.ent_emby_url.grid(row=1, column=1, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(emby_frame, text="API Key").grid(row=1, column=2, sticky="e", pady=(4, 0))
-        self.ent_emby_key = ttk.Entry(emby_frame, textvariable=self.var_emby_key, width=28, show="*")
-        self.ent_emby_key.grid(row=1, column=3, sticky="w", padx=(4, 10), pady=(4, 0))
-        ttk.Label(emby_frame, text="超时(秒)").grid(row=2, column=0, sticky="e", pady=(4, 0))
-        self.ent_emby_timeout = ttk.Entry(emby_frame, textvariable=self.var_emby_timeout, width=6)
-        self.ent_emby_timeout.grid(row=2, column=1, sticky="w", padx=(4, 10), pady=(4, 0))
+        emby_frame = make_card(tab, "可选 Emby 联动（仅 HTTP API 刷新，不访问 Emby 数据库；默认关闭）")
+        emby_frame.columnconfigure(1, weight=1)
+        emby_frame.columnconfigure(3, weight=1)
+        ui_theme.FluentCheckbutton(emby_frame, text="启用 Emby 联动", variable=self.var_emby_enabled).grid(row=0, column=0, sticky="w")
+        ui_theme.FluentCheckbutton(emby_frame, text="整理成功后刷新媒体库", variable=self.var_emby_refresh).grid(row=0, column=1, columnspan=3, sticky="w", padx=(12, 0))
+        ttk.Label(emby_frame, text="地址").grid(row=1, column=0, sticky="e", pady=5)
+        self.ent_emby_url = ttk.Entry(emby_frame, textvariable=self.var_emby_url)
+        self.ent_emby_url.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=5)
+        ttk.Label(emby_frame, text="API Key").grid(row=1, column=2, sticky="e", pady=5)
+        self.ent_emby_key = ttk.Entry(emby_frame, textvariable=self.var_emby_key, show="*")
+        self.ent_emby_key.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=5)
+        ttk.Label(emby_frame, text="超时（秒）").grid(row=2, column=0, sticky="e", pady=5)
+        self.ent_emby_timeout = ttk.Entry(emby_frame, textvariable=self.var_emby_timeout)
+        self.ent_emby_timeout.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=5)
         self.btn_test_emby = ttk.Button(emby_frame, text="测试连接", command=self.test_emby_connection)
-        self.btn_test_emby.grid(row=2, column=2, sticky="w", pady=(4, 0))
-        ttk.Label(emby_frame, textvariable=self.var_emby_info, foreground="#555").grid(
-            row=2, column=3, sticky="w", padx=(4, 0), pady=(4, 0))
-
-        bottom = ttk.Frame(tab)
-        bottom.pack(fill="x", pady=(10, 0))
-        self.btn_save_settings = ttk.Button(bottom, text="保存设置", command=self.save_settings)
-        self.btn_save_settings.pack(side="left")
-        ttk.Label(
-            bottom,
-            text="设置保存在程序目录 config.json；多套配置方案保存在程序目录 configs\\（顶部“配置方案”可切换/新建/重命名）。任务数据库：data\\tasks.db。",
-            foreground="#666",
-        ).pack(side="left", padx=(12, 0))
+        self.btn_test_emby.grid(row=2, column=2, columnspan=2, sticky="w", pady=5)
+        ttk.Label(emby_frame, textvariable=self.var_emby_info, foreground=ui_theme.MUTED,
+                  wraplength=520, justify="left").grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
     # ------------------------------------------------------------------ 配置读写
     def current_provider_key(self) -> str:
@@ -2945,6 +3700,24 @@ class ScraperApp(tk.Tk):
             source_dirs=list(self._source_dirs), exclude_dirs=list(self._exclude_dirs),
             output_dir=self.var_output.get().strip(), recursive=bool(self.var_recursive.get()),
             skip_if_nfo=bool(self.var_skip_nfo.get()), lock_nfo=bool(self.var_lock_nfo.get()),
+            nfo_filter_directors=bool(self.var_nfo_filter_directors.get()),
+            nfo_filter_male_actors=bool(self.var_nfo_filter_male_actors.get()),
+            nfo_filter_male_names=nfo_filters.parse_male_names(
+                self.var_nfo_filter_male_names.get()),
+            poster_auto_crop_right=bool(self.var_crop_from_fanart.get()),
+            poster_watermark_ltx_keywords=poster_watermarks.parse_keywords(
+                self.var_wm_ltx_keywords.get()),
+            poster_watermark_crack_keywords=poster_watermarks.parse_keywords(
+                self.var_wm_crack_keywords.get()),
+            poster_watermark_subtitle_keywords=poster_watermarks.parse_keywords(
+                self.var_wm_subtitle_keywords.get()),
+            poster_watermark_resolution=bool(self.var_watermark_resolution.get()),
+            organizer_rename_by_number=bool(self.var_rename_by_number.get()),
+            source_cleanup_enabled=bool(self.var_source_cleanup.get()),
+            source_cleanup_keywords=poster_watermarks.parse_keywords(
+                self.var_source_cleanup_keywords.get()),
+            source_cleanup_include_videos=bool(
+                self.var_source_cleanup_include_videos.get()),
         ).normalized()
         try:
             cache_ttl = int(float(self.var_cache_ttl.get() or 24))
@@ -2981,7 +3754,15 @@ class ScraperApp(tk.Tk):
             except (TypeError, ValueError):
                 weights[k] = float(default)
         known_keys = [k for k, _ in (self._provider_choices or provider_choices())]
-        priorities = [k for k in getattr(self, "_multi_priority", []) if k in known_keys]
+        checked = getattr(self, "_multi_checked", None)
+        if checked is None:
+            checked = set(known_keys)
+        priorities = [k for k in getattr(self, "_multi_priority", [])
+                      if k in known_keys and k in checked]
+        if not priorities:
+            # 一个都不勾选时退回当前主数据源，避免“空列表 = 全部源”的歧义
+            current = self.current_provider_key()
+            priorities = [current] if current in known_keys else known_keys[:1]
         cfg.multi = MultiSourceSettings(
             enabled=bool(self.var_multi_enabled.get()), providers=priorities,
             concurrency=concurrency, timeout=multi_timeout, retries=multi_retries,
@@ -2998,8 +3779,231 @@ class ScraperApp(tk.Tk):
                 refresh_on_success=bool(self.var_emby_refresh.get()),
                 timeout=emby_timeout,
             ).normalized()
+        if hasattr(self, "var_tr_enabled"):
+            cfg.translation = self._translation_settings_from_ui()
         self.app_config = cfg
         return cfg
+
+    def _apply_translation_config_to_vars(self, tr_cfg: TranslationSettings) -> None:
+        """把翻译配置写入设置页变量（启动初始化 / 切换配置方案后刷新）。"""
+        if not hasattr(self, "var_tr_enabled"):
+            return
+        cfg = tr_cfg.normalized()
+        if cfg.scope == "title" and "plot" in cfg.fields:
+            # 设置自愈：已勾选「简介」翻译字段但 API 范围为「仅翻译标题」（历史配置常见）时，
+            # 以简介字段为准对齐为「标题和简介」，避免勾了简介却始终不翻译简介。
+            cfg.scope = "title_overview"
+        from . import translator
+
+        self.var_tr_enabled.set(bool(cfg.enabled))
+        self.var_tr_engine.set({
+            "local": TR_ENGINE_LOCAL, "llm": TR_ENGINE_LLM, "api": TR_ENGINE_API,
+        }.get(cfg.engine, TR_ENGINE_LOCAL))
+        self.var_tr_target.set(cfg.target_language)
+        for field_name, var in self.var_tr_fields.items():
+            var.set(field_name in cfg.fields)
+        self.var_tr_prompt.set(cfg.prompt)
+        if hasattr(self, "txt_tr_prompt"):
+            try:
+                self.txt_tr_prompt.delete("1.0", "end")
+                self.txt_tr_prompt.insert("1.0", cfg.prompt)
+            except tk.TclError:
+                pass
+        self.var_tr_api_url.set(cfg.api_url or (DEFAULT_TRANSLATOR_API_URL if cfg.engine == "api" else ""))
+        self.var_tr_api_key.set(cfg.api_key)
+        self.var_tr_model.set(cfg.model)
+        source_label = {v: k for k, v in TR_SOURCE_LANG_OPTIONS}.get(cfg.source_language, "自动识别 (auto)")
+        self.var_tr_source_lang.set(source_label)
+        self.var_tr_jav.set(bool(cfg.translate_jav))
+        self.var_tr_western.set(bool(cfg.translate_western))
+        scope_label = {v: k for k, v in TR_SCOPE_OPTIONS}.get(cfg.scope, "标题和简介")
+        self.var_tr_scope.set(scope_label)
+        self.var_tr_force.set(bool(cfg.force_retranslate))
+        self.var_tr_timeout.set(str(cfg.timeout))
+        self.var_tr_status.set(translator.model_status_text(cfg))
+        if hasattr(self, "btn_tr_download"):
+            self.btn_tr_download.configure(state="disabled" if cfg.engine == "api" else "normal")
+
+    def _on_tr_plot_field_toggled(self) -> None:
+        """翻译字段「简介」与 API 翻译范围联动：勾选简介 → 标题和简介；取消 → 仅翻译标题。"""
+        var = self.var_tr_fields.get("plot")
+        want_plot = bool(var is not None and var.get())
+        scope_label = "标题和简介" if want_plot else "仅翻译标题"
+        if self.var_tr_scope.get() != scope_label:
+            self.var_tr_scope.set(scope_label)
+
+    def _on_tr_scope_changed(self, _event=None) -> None:
+        """API 翻译范围与翻译字段「简介」联动，保证两者一致（勾选简介时简介一定被翻译）。"""
+        var = self.var_tr_fields.get("plot")
+        if var is None:
+            return
+        want_plot = self.var_tr_scope.get() == "标题和简介"
+        if bool(var.get()) != want_plot:
+            var.set(want_plot)
+
+    def _on_tr_engine_changed(self, _event=None) -> None:
+        """切换翻译引擎时的界面联动：API 引擎补默认地址并禁用离线模型下载。"""
+        from . import translator
+
+        engine = {
+            TR_ENGINE_LOCAL: "local", TR_ENGINE_LLM: "llm", TR_ENGINE_API: "api",
+        }.get(self.var_tr_engine.get(), "local")
+        if engine == "api" and not self.var_tr_api_url.get().strip():
+            self.var_tr_api_url.set(DEFAULT_TRANSLATOR_API_URL)
+        if hasattr(self, "btn_tr_download"):
+            self.btn_tr_download.configure(state="disabled" if engine == "api" else "normal")
+        if hasattr(self, "var_tr_status"):
+            self.var_tr_status.set(translator.model_status_text(self._translation_settings_from_ui()))
+
+    def _translation_settings_from_ui(self) -> TranslationSettings:
+        """从设置页控件读取翻译配置（未构建控件时返回默认值）。"""
+        if not hasattr(self, "var_tr_enabled"):
+            return TranslationSettings()
+        try:
+            prompt = self.txt_tr_prompt.get("1.0", "end").strip()
+        except (AttributeError, tk.TclError):
+            prompt = self.var_tr_prompt.get()
+        engine_label = self.var_tr_engine.get() if hasattr(self, "var_tr_engine") else TR_ENGINE_LOCAL
+        engine = "api" if engine_label == TR_ENGINE_API else (
+            "local" if engine_label == TR_ENGINE_LOCAL else "llm")
+        source_lang = {k: v for k, v in TR_SOURCE_LANG_OPTIONS}.get(
+            self.var_tr_source_lang.get() if hasattr(self, "var_tr_source_lang") else "",
+            "auto",
+        )
+        scope = {k: v for k, v in TR_SCOPE_OPTIONS}.get(
+            self.var_tr_scope.get() if hasattr(self, "var_tr_scope") else "",
+            "title_overview",
+        )
+        try:
+            timeout = float(self.var_tr_timeout.get()) if hasattr(self, "var_tr_timeout") else 120.0
+        except (TypeError, ValueError, tk.TclError):
+            timeout = 120.0
+        return TranslationSettings(
+            enabled=bool(self.var_tr_enabled.get()),
+            engine=engine,
+            target_language=self.var_tr_target.get().strip() or "zh-CN",
+            fields=[f for f in TRANSLATION_FIELDS
+                    if self.var_tr_fields.get(f) is not None and self.var_tr_fields[f].get()],
+            prompt=prompt,
+            api_url=self.var_tr_api_url.get().strip(),
+            api_key=self.var_tr_api_key.get().strip(),
+            model=self.var_tr_model.get().strip(),
+            source_language=source_lang,
+            translate_jav=bool(self.var_tr_jav.get()) if hasattr(self, "var_tr_jav") else True,
+            translate_western=bool(self.var_tr_western.get()) if hasattr(self, "var_tr_western") else True,
+            scope=scope,
+            force_retranslate=bool(self.var_tr_force.get()) if hasattr(self, "var_tr_force") else False,
+            timeout=timeout,
+        ).normalized()
+
+    def download_translation_model(self) -> None:
+        """后台下载离线翻译模型（约 600 MB），不阻塞界面。"""
+        from . import translator
+
+        settings = self._translation_settings_from_ui()
+        if settings.engine == "api":
+            messagebox.showinfo("离线翻译模型", "当前翻译引擎是本地翻译 API，无需下载离线模型。")
+            return
+        if translator.model_ready(settings):
+            self.var_tr_status.set("离线模型已就绪，无需重复下载")
+            return
+        self.btn_tr_download.configure(state="disabled")
+        self.var_tr_status.set("开始下载离线模型（约 600 MB）…")
+        self._log("开始下载离线翻译模型：%s" % translator.model_dir(settings))
+
+        def worker():
+            last_pct: Dict[str, int] = {}
+            done_prev: Dict[str, int] = {n: 0 for n, _, _ in translator.MODEL_FILES}
+            total_all = sum(size for _, size, _ in translator.MODEL_FILES)
+            current = [""]
+
+            def progress(name, done, total):
+                if name != current[0]:
+                    current[0] = name
+                    last_pct[name] = -1
+                    self.after(0, lambda n=name: self.var_tr_status.set("下载 %s：连接中…" % n))
+                pct = int(done * 100 / total) if total else 0
+                if pct >= last_pct.get(name, -1) + 2 or pct == 100:
+                    last_pct[name] = pct
+                    total_done = done + sum(v for k, v in done_prev.items() if k != name)
+                    overall = int(total_done * 100 / total_all) if total_all else 0
+                    self.after(0, lambda n=name, p=pct, d=done, t=total, o=overall: self.var_tr_status.set(
+                        "下载 %s：%d%%（%.0f/%.0f MB）· 总进度 %d%%" % (
+                            n, p, d / 1048576.0, t / 1048576.0, o)))
+                done_prev[name] = done
+
+            try:
+                path = translator.download_model(settings, progress=progress)
+                self.after(0, lambda: self.var_tr_status.set("离线模型已就绪：%s" % path))
+                self.after(0, lambda: self._log("离线翻译模型下载完成：%s" % path))
+            except Exception as exc:  # noqa: BLE001
+                self.after(0, lambda e=exc: (
+                    self.var_tr_status.set("下载失败：%s" % str(e)[:120]),
+                    self._log("离线翻译模型下载失败：%s" % e),
+                    messagebox.showerror("下载失败", "离线模型下载失败：%s" % str(e)[:300]),
+                ))
+            finally:
+                self.after(0, lambda: self.btn_tr_download.configure(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def verify_translation(self) -> None:
+        """用一条样例元数据验证当前翻译引擎。"""
+        from . import translator
+
+        settings = self._translation_settings_from_ui()
+        sample = "HALT-097 【個撮】 フェラなら撮らしてくれた！14 あ～んぐり口内射精9人"
+        if settings.engine == "api":
+            if not settings.api_key:
+                messagebox.showinfo("验证本地翻译 API", "请先填写 API Key。")
+                return
+            from . import local_translator_api
+
+            self.var_tr_status.set("正在验证本地翻译 API…")
+            self._log("验证元数据翻译：引擎=api，目标=%s，地址=%s" % (settings.target_language, settings.api_url))
+
+            def api_worker():
+                try:
+                    info = local_translator_api.verify_sample(settings)
+                    status = str(info.get("status") or "unknown")
+                    title = str(info.get("title") or "")
+                    overview = str(info.get("overview") or "")
+                    self.after(0, lambda: (
+                        self.var_tr_status.set("本地翻译 API 验证完成（status=%s）" % status),
+                        messagebox.showinfo(
+                            "翻译验证（本地翻译 API）",
+                            "状态：%s\n\n标题：\n%s\n\n简介：\n%s" % (status, title, overview[:600]),
+                        ),
+                    ))
+                except Exception as exc:  # noqa: BLE001
+                    safe = str(exc)[:300]
+                    self.after(0, lambda s=safe: (
+                        self.var_tr_status.set("验证失败：%s" % s[:100]),
+                        messagebox.showwarning("翻译验证失败", s),
+                    ))
+
+            threading.Thread(target=api_worker, daemon=True).start()
+            return
+        if settings.engine == "local" and not translator.model_ready(settings):
+            messagebox.showinfo("验证元数据翻译", "离线翻译模型尚未下载，请先点击“下载离线翻译模型”。")
+            return
+        self.var_tr_status.set("正在验证翻译…")
+        self._log("验证元数据翻译：引擎=%s，目标=%s" % (settings.engine, settings.target_language))
+
+        def worker():
+            try:
+                result = translator.translate_sample(sample, settings)
+                self.after(0, lambda: (
+                    self.var_tr_status.set("验证完成"),
+                    messagebox.showinfo("翻译验证", "原文：%s\n\n译文：%s" % (sample, result)),
+                ))
+            except Exception as exc:  # noqa: BLE001
+                self.after(0, lambda e=exc: (
+                    self.var_tr_status.set("验证失败：%s" % str(e)[:100]),
+                    messagebox.showwarning("翻译验证失败", str(e)[:300]),
+                ))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------------ 备份恢复 / Emby（v0.9.5）
     def backup_database_now(self) -> None:
@@ -3146,9 +4150,38 @@ class ScraperApp(tk.Tk):
                 if k not in items:
                     items.append(k)
             self._multi_priority = items
+            checked = getattr(self, "_multi_checked", None)
+            if checked is None:
+                checked = set(items)
+            self._multi_checked = set(checked) & set(items)
             for k in items:
-                self.lb_multi_priority.insert("end", k)
+                mark = "☑" if k in self._multi_checked else "☐"
+                self.lb_multi_priority.insert("end", "%s %s" % (mark, k))
         except (tk.TclError, AttributeError):
+            pass
+
+    def _toggle_multi_priority(self) -> None:
+        """切换当前选中数据源是否参与多源搜索与字段互补合并。"""
+        try:
+            sel = list(self.lb_multi_priority.curselection())
+        except (tk.TclError, AttributeError):
+            return
+        if not sel:
+            return
+        idx = sel[0]
+        if not (0 <= idx < len(self._multi_priority)):
+            return
+        key = self._multi_priority[idx]
+        checked = set(getattr(self, "_multi_checked", set()))
+        if key in checked:
+            checked.discard(key)
+        else:
+            checked.add(key)
+        self._multi_checked = checked
+        self._refresh_multi_priority_list()
+        try:
+            self.lb_multi_priority.selection_set(idx)
+        except tk.TclError:
             pass
 
     def _move_multi_priority(self, delta: int) -> None:
@@ -3259,10 +4292,105 @@ class ScraperApp(tk.Tk):
         self._last_summary = None
         self._preview_ctx = {"tab1": None, "batch": None}
         self._preview_photos.clear()
+        self._preview_sources.clear()
         self._log("已清空任务列表：%d 条记录（未删除任何媒体文件；备份：%s）" % (
             removed, backup_path or "无"))
         self.refresh_all()
         self.var_status.set("已清空任务列表（%d 条），未删除任何媒体文件" % removed)
+
+    def clear_failure_list(self) -> None:
+        """任务中心：清空全部失败 / 未匹配 / 待确认任务记录（不删除任何媒体文件）。"""
+        self._clear_failure_tasks(None)
+
+    def clear_selected_failures(self) -> None:
+        """任务中心：清除选中的失败任务记录（不删除任何媒体文件）。"""
+        try:
+            ids = [int(iid) for iid in self.fail_tree.selection()]
+        except (ValueError, tk.TclError):
+            ids = []
+        if not ids:
+            messagebox.showinfo("提示", "请先在任务中心选中要清除的失败任务。", parent=self)
+            return
+        self._clear_failure_tasks(ids)
+
+    def _clear_failure_tasks(self, task_ids: Optional[List[int]] = None) -> None:
+        """清除失败/未匹配/待确认任务记录：只删任务记录（清空前自动备份），不删媒体文件。
+
+        清除后记录从 tasks 表移除，因此不再显示在任务中心与批量刮削任务列表；
+        已成功整理的历史记录、演员库、媒体库不受影响。task_ids 为 None 表示清空全部失败任务。
+        """
+        if self._busy or self._batch_running:
+            messagebox.showinfo("提示", "当前有任务正在运行，请先停止或等待完成后再清除失败任务。",
+                                parent=self)
+            return
+        try:
+            if task_ids is None:
+                total = int(sum(self.store.failure_counts().values()))
+            else:
+                # 仅统计仍处于失败 / 未匹配 / 待确认状态的选中任务
+                failure_ids = {int(t["id"]) for t in self.store.failure_tasks()}
+                target_ids = [int(x) for x in task_ids if int(x) in failure_ids]
+                total = len(target_ids)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showwarning("清除失败任务", "读取失败任务列表失败：%s" % exc, parent=self)
+            return
+        if total <= 0:
+            self.var_status.set("没有可清除的失败任务")
+            messagebox.showinfo("清除失败任务", "当前没有可清除的失败 / 未匹配 / 待确认任务。",
+                                parent=self)
+            return
+        scope = "全部" if task_ids is None else "选中的"
+        if not messagebox.askyesno(
+                "清除失败任务",
+                "确定清除%s %d 条失败 / 未匹配 / 待确认任务记录吗？\n\n"
+                "· 只删除这些任务记录，不删除任何视频、NFO、图片或文件夹；\n"
+                "· 清除后这些影片不再显示在任务中心与批量刮削任务列表；\n"
+                "· 已成功整理的历史记录、演员库、媒体库不受影响；\n"
+                "· 若日后重新扫描源目录，命中该文件的影片会重新建立任务并再次尝试刮削；\n"
+                "· 清除前会自动备份一次任务数据库（data\\backups）。\n\n是否继续？" % (scope, total),
+                parent=self):
+            return
+        backup_path = ""
+        try:
+            backup_path = str(self.store.backup_now("clear_failures"))
+        except Exception as exc:  # noqa: BLE001
+            self._log("清除失败任务前自动备份失败（继续清除）：%s" % exc)
+        try:
+            removed = self.store.clear_failures(
+                task_ids=None if task_ids is None else target_ids)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("清除失败任务失败", "清除失败任务失败：%s" % exc, parent=self)
+            return
+        if removed <= 0:
+            self.var_status.set("没有可清除的失败任务")
+            self.refresh_all()
+            return
+        if task_ids is None:
+            self._candidate_cache.clear()
+            self._candidate_loading.clear()
+        else:
+            for tid in target_ids:
+                self._candidate_cache.pop(tid, None)
+                self._candidate_loading.discard(tid)
+                self._task_cache.pop(tid, None)
+        # 当前选中的任务已被清除时，重置右侧面板与预览（避免残留已删除任务信息）
+        selected = self._selected_task_id
+        if selected is not None and self.store.get(selected) is None:
+            self._selected_task_id = None
+            self._batch_meta = None
+            self._batch_preview_token = ""
+            self._batch_preview_final_id = ""
+            self._cand_items = []
+            try:
+                self.var_info2.set("")
+                self.cand_tree.delete(*self.cand_tree.get_children())
+            except (AttributeError, tk.TclError):
+                pass
+            self._clear_preview("batch")
+        self._log("已清除失败任务记录：%d 条（未删除任何媒体文件；备份：%s）" % (
+            removed, backup_path or "无"))
+        self.refresh_all()
+        self.var_status.set("已清除 %d 条失败任务记录，相关影片不再显示在刮削列表与任务中心" % removed)
 
     def save_settings(self) -> None:
         self._refresh_source_state()
@@ -3272,6 +4400,17 @@ class ScraperApp(tk.Tk):
             len(self._source_dirs), len(self._exclude_dirs),
             self.var_output.get().strip() or "未设置", "是" if self.var_recursive.get() else "否"))
         self.var_status.set("设置已保存")
+
+    def current_nfo_filter(self) -> Dict[str, Any]:
+        """当前界面上的 NFO 内容过滤设置（主线程读取 Tk 变量，供预览/保存/工作线程快照使用）。"""
+        try:
+            return nfo_filters.normalize_settings({
+                "filter_directors": bool(self.var_nfo_filter_directors.get()),
+                "filter_male_actors": bool(self.var_nfo_filter_male_actors.get()),
+                "male_names": self.var_nfo_filter_male_names.get(),
+            })
+        except (AttributeError, tk.TclError):
+            return nfo_filters.settings_from_library(self.app_config.library)
 
     def _refresh_source_state(self) -> None:
         """从控件同步列表（防止直接操作 Listbox 的情况）。"""
@@ -3339,46 +4478,123 @@ class ScraperApp(tk.Tk):
             self._update_path_summaries()
 
     # ------------------------------------------------------------------ 日志 / 队列
+    def toggle_log(self) -> None:
+        """展开或收起日志；只改变可见性，不清空日志内容。"""
+        self._log_expanded = not bool(getattr(self, "_log_expanded", False))
+        if self._log_expanded:
+            self.log_body.pack(fill="both", expand=True)
+            self.var_log_toggle.set("运行日志　收起")
+            self.log_text.see("end")
+        else:
+            self.log_body.pack_forget()
+            self.var_log_toggle.set("运行日志　展开")
+
     def _emit_log(self, msg: str) -> None:
         self.q.put(("log", msg))
 
     def _log(self, msg: str) -> None:
-        line = "[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg)
+        self._append_log_lines([msg])
+
+    def _append_log_lines(self, messages: List[str]) -> None:
+        """批量写入日志文本框（一次插入 + 一次滚动）并限制最大行数，同时写入脱敏日志文件。"""
+        if not messages:
+            return
+        stamp = datetime.now().strftime("%H:%M:%S")
+        text = "\n".join("[%s] %s" % (stamp, msg) for msg in messages) + "\n"
         try:
             self.log_text.configure(state="normal")
-            self.log_text.insert("end", line + "\n")
+            self.log_text.insert("end", text)
+            try:
+                total_lines = int(str(self.log_text.index("end-1c")).split(".")[0])
+                max_lines = int(getattr(self, "_LOG_TEXT_MAX_LINES", 3000))
+                if total_lines > max_lines:
+                    self.log_text.delete("1.0", "%d.0" % (total_lines - max_lines + 1))
+            except (ValueError, tk.TclError):
+                pass
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
         except tk.TclError:
             pass
         try:
             from .log_utils import log_line
-            log_line("INFO", msg)
         except Exception:  # noqa: BLE001 - 日志文件写入失败不影响界面
-            pass
+            return
+        for msg in messages:
+            try:
+                log_line("INFO", msg)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _poll(self) -> None:
+        self._poll_batch = True
         try:
             while True:
-                kind, payload = self.q.get_nowait()
+                try:
+                    kind, payload = self.q.get_nowait()
+                except queue.Empty:
+                    break
                 handler = getattr(self, "_handle_" + kind, None)
                 if handler is not None:
                     handler(payload)
-        except queue.Empty:
-            pass
         except Exception:  # noqa: BLE001
             try:
                 self._log("界面消息处理异常：" + traceback.format_exc().strip().splitlines()[-1])
             except Exception:  # noqa: BLE001
                 pass
+        finally:
+            self._poll_batch = False
+        try:
+            self._flush_pending_ui()
+        except Exception:  # noqa: BLE001 - 界面刷新异常不得中断轮询
+            pass
         self.after(120, self._poll)
+
+    def _flush_pending_ui(self) -> None:
+        """一轮事件处理结束后统一刷新：日志合并插入、仪表盘合并刷新、失败/演员列表节流刷新。"""
+        if self._pending_logs:
+            logs, self._pending_logs = self._pending_logs, []
+            self._append_log_lines(logs)
+        if self._dashboard_dirty:
+            self._dashboard_dirty = False
+            self._refresh_dashboard()
+        now = time.monotonic()
+        interval = 1.0 if self._batch_running else 0.0
+        if self._failures_dirty and (now - self._last_failures_refresh >= interval):
+            self._failures_dirty = False
+            self._last_failures_refresh = now
+            self.refresh_failures()
+        if self._actors_dirty and (now - self._last_actors_refresh >= interval):
+            self._actors_dirty = False
+            self._last_actors_refresh = now
+            self.refresh_actors()
+
+    def _request_dashboard_refresh(self) -> None:
+        if self._poll_batch:
+            self._dashboard_dirty = True
+        else:
+            self._refresh_dashboard()
+
+    def _request_failures_refresh(self) -> None:
+        if self._poll_batch:
+            self._failures_dirty = True
+        else:
+            self.refresh_failures()
+
+    def _request_actors_refresh(self) -> None:
+        if self._poll_batch:
+            self._actors_dirty = True
+        else:
+            self.refresh_actors()
 
     def _pipeline_event(self, event: Dict[str, Any]) -> None:
         """流水线事件回调（工作线程调用，只投递队列）。"""
         self.q.put(("task_event", event))
 
     def _handle_log(self, msg: str) -> None:
-        self._log(msg)
+        if getattr(self, "_poll_batch", False):
+            self._pending_logs.append(msg)
+        else:
+            self._log(msg)
 
     def _handle_status(self, msg: str) -> None:
         self.var_status.set(msg)
@@ -3393,14 +4609,14 @@ class ScraperApp(tk.Tk):
     def _handle_task_event(self, event: Dict[str, Any]) -> None:
         kind = event.get("type")
         if kind == "log":
-            self._log(event.get("message") or "")
+            self._handle_log(event.get("message") or "")
         elif kind == "task":
             task = event.get("task")
             if task:
                 self._upsert_task_row(task)
                 if task.get("status") in (STATUS_SUCCESS, STATUS_FAILED, STATUS_UNMATCHED, STATUS_CONFIRM):
-                    self.refresh_failures()
-                    self.refresh_actors()
+                    self._request_failures_refresh()
+                    self._request_actors_refresh()
                 if self._selected_task_id == task.get("id"):
                     self._refresh_task_panel(task)
         elif kind == "move_progress":
@@ -3424,7 +4640,7 @@ class ScraperApp(tk.Tk):
             self._progress_total = int(event.get("total") or 0)
             self._progress_done = int(event.get("done") or 0)
             self._update_progress_widgets(event)
-        self._refresh_dashboard()
+        self._request_dashboard_refresh()
 
     def _update_progress_widgets(self, s: Dict[str, Any]) -> None:
         total = int(s.get("total") or 0)
@@ -3804,21 +5020,49 @@ class ScraperApp(tk.Tk):
                 continue
         return None
 
+    def _load_local_cover_cached(self, path: Path):
+        """本地封面解码 + 小内存缓存（最多 6 张、像素 ≤ 4MP）；文件变化自动失效。"""
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (str(path), int(st.st_mtime_ns), int(st.st_size))
+        cache = self._cover_image_cache
+        image = cache.get(key)
+        if image is not None:
+            cache.pop(key, None)
+            cache[key] = image  # 命中后移到末尾（最近使用）
+            return image
+        try:
+            image = decode_image(path.read_bytes())
+        except Exception:  # noqa: BLE001
+            image = None
+        if image is not None:
+            try:
+                pixels = int(image.width) * int(image.height)
+            except Exception:  # noqa: BLE001
+                pixels = 0
+            if pixels <= 4_000_000:
+                cache[key] = image
+                while len(cache) > 6:
+                    cache.pop(next(iter(cache)))
+        return image
+
     def _show_task_cover(self, task: Dict[str, Any]) -> None:
         local = self._task_local_cover(task)
         if local is not None:
-            try:
-                image = decode_image(local.read_bytes())
-            except Exception:  # noqa: BLE001
-                image = None
+            image = self._load_local_cover_cached(local)
             if image is not None:
                 self._set_preview_image("batch", image)
+                poster_path = str(local) if local.name.lower() == "poster.jpg" else ""
+                self._set_preview_source("batch", poster_path=poster_path, task=task)
                 return
         matched_id = str(task.get("matched_id") or "").strip()
         if matched_id:
             task_id = int(task.get("id") or 0)
             token = self._batch_token("task")
             self._batch_preview_token = token
+            self._set_preview_source("batch", task=task)
             self._set_preview_image("batch", None, "封面加载中…")
             try:
                 provider = self.make_provider(task.get("provider") or None)
@@ -3900,6 +5144,17 @@ class ScraperApp(tk.Tk):
         if str(current.id) != str(item_id):
             return
         self._batch_preview_final_id = str(item_id)
+        src_url = ""
+        if meta is not None:
+            src_url = str((getattr(meta, "poster_urls", None) or [""])[0] or "")
+            if not src_url:
+                cands = getattr(meta, "fanart_candidates", None) or []
+                first = cands[0] if cands else None
+                src_url = str(getattr(first, "url", None)
+                              or (first.get("url", "") if isinstance(first, dict) else str(first or "")))
+        if not src_url:
+            src_url = str(getattr(current, "image", "") or "")
+        self._set_preview_source("batch", source_url=src_url, task=self._selected_task())
         if meta is not None:
             self._batch_meta = meta
         if image is not None:
@@ -3962,7 +5217,12 @@ class ScraperApp(tk.Tk):
                     "title": str(task.get("movie_title") or task.get("matched_title") or stem),
                     "actors": str(task.get("actor") or ""),
                 })
-        return fields, (meta if meta is not None else None)
+        nfo_filter = self.current_nfo_filter()
+        base_meta = meta if meta is not None else None
+        fields = nfo_filters.filter_manual_fields(fields, base_meta, nfo_filter)
+        if base_meta is not None:
+            base_meta = nfo_filters.apply_to_metadata(base_meta, nfo_filter)
+        return fields, base_meta
 
     def open_manual_nfo_editor(self, task: Optional[Dict[str, Any]] = None,
                                meta=None) -> Optional[ManualNfoDialog]:
@@ -3998,6 +5258,7 @@ class ScraperApp(tk.Tk):
             base_meta=base_meta,
             lock_nfo=lock_nfo,
             on_saved=lambda result, t=dict(task): self._on_manual_nfo_saved(t, result),
+            nfo_filter=self.current_nfo_filter(),
         )
         self._nfo_edit_dialog = dialog
         try:
@@ -4029,6 +5290,8 @@ class ScraperApp(tk.Tk):
         path = str(result.get("path") or "")
         self._log("已手动编辑并写入 NFO：%s（%s）" % (
             path, "已更新" if result.get("changed") else "内容未变化"))
+        for line in nfo_filters.report_lines(result.get("filter_report")):
+            self._log(line)
         try:
             self.var_status.set("已手动写入 NFO：%s" % path)
         except tk.TclError:
@@ -4055,8 +5318,10 @@ class ScraperApp(tk.Tk):
                 subtitle = "来源：已写入的 NFO 文件  %s" % nfo_path
         if content is None and self._batch_meta is not None:
             try:
+                nfo_meta = nfo_filters.apply_to_metadata(
+                    self._batch_meta, self.current_nfo_filter())
                 content = build_nfo_bytes(
-                    self._batch_meta, lockdata=bool(self.var_lock_nfo.get())
+                    nfo_meta, lockdata=bool(self.var_lock_nfo.get())
                 ).decode("utf-8", errors="replace")
             except Exception as exc:  # noqa: BLE001
                 messagebox.showwarning("NFO 预览失败", str(exc), parent=self)
@@ -4118,6 +5383,7 @@ class ScraperApp(tk.Tk):
         recursive = bool(self.var_recursive.get())
         self._busy = True
         self._batch_running = True
+        self._last_dashboard_stats = 0.0
         self._stop_event.clear()
         self._pause_event.clear()
         try:
@@ -4137,7 +5403,10 @@ class ScraperApp(tk.Tk):
         # Tk 变量只能在主线程读取：在启动工作线程前取快照
         lock_nfo = bool(self.var_lock_nfo.get())
         skip_if_nfo = bool(self.var_skip_nfo.get())
+        crop_poster_from_fanart = bool(self.var_crop_from_fanart.get())
+        poster_watermark = self.app_config.library
         actor_aliases = dict(self.app_config.actor_aliases)
+        nfo_filter = self.current_nfo_filter()
 
         def worker():
             try:
@@ -4155,8 +5424,11 @@ class ScraperApp(tk.Tk):
                     actor_aliases=actor_aliases,
                     lock_nfo=lock_nfo,
                     skip_if_nfo=skip_if_nfo,
+                    crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
                     pause=self._pause_event,
                     journal=journal,
+                    translation=self.app_config.translation,
+                    nfo_filter=nfo_filter,
                 )
                 self.q.put(("batch_done", summary))
             except Exception as exc:  # noqa: BLE001
@@ -4227,7 +5499,10 @@ class ScraperApp(tk.Tk):
             return
         task_id = int(task["id"])
         lock_nfo = bool(self.var_lock_nfo.get())
+        crop_poster_from_fanart = bool(self.var_crop_from_fanart.get())
+        poster_watermark = self.app_config.library
         actor_aliases = dict(self.app_config.actor_aliases)
+        nfo_filter = self.current_nfo_filter()
         self._busy = True
         self.var_status.set("正在刮削并整理：%s …" % candidate.title)
         self._update_action_state()
@@ -4240,6 +5515,9 @@ class ScraperApp(tk.Tk):
                     conflict_resolver=self._resolve_conflict,
                     actor_aliases=actor_aliases,
                     lock_nfo=lock_nfo,
+                    crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+                    translation=self.app_config.translation,
+                    nfo_filter=nfo_filter,
                 )
             except Exception as exc:  # noqa: BLE001
                 res = {"ok": False, "error": str(exc)}
@@ -4471,6 +5749,7 @@ class ScraperApp(tk.Tk):
             return
         self._busy = True
         self._batch_running = True
+        self._last_dashboard_stats = 0.0
         self._stop_event.clear()
         self._pause_event.clear()
         try:
@@ -4482,7 +5761,10 @@ class ScraperApp(tk.Tk):
         self._update_action_state()
         self._log("开始批量重试 %d 个失败/待确认任务（数据源：%s）" % (len(ids), provider.display_name or provider.key))
         lock_nfo = bool(self.var_lock_nfo.get())
+        crop_poster_from_fanart = bool(self.var_crop_from_fanart.get())
+        poster_watermark = self.app_config.library
         actor_aliases = dict(self.app_config.actor_aliases)
+        nfo_filter = self.current_nfo_filter()
 
         def worker():
             try:
@@ -4497,8 +5779,11 @@ class ScraperApp(tk.Tk):
                     conflict_resolver=self._resolve_conflict,
                     actor_aliases=actor_aliases,
                     lock_nfo=lock_nfo,
+                    crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
                     pause=self._pause_event,
                     journal=journal,
+                    translation=self.app_config.translation,
+                    nfo_filter=nfo_filter,
                 )
                 self.q.put(("retry_done", summary))
             except Exception as exc:  # noqa: BLE001
@@ -4513,6 +5798,86 @@ class ScraperApp(tk.Tk):
             return
         path = Path(task["video_path"])
         open_in_explorer(path if path.exists() else path.parent)
+
+    def open_selected_source_dir(self) -> None:
+        """定位当前选中任务的影片目录：已整理优先打开目标目录，否则打开源视频所在目录。"""
+        task = self._selected_task()
+        if task is None:
+            messagebox.showinfo("提示", "请先在任务列表中选中一部影片")
+            return
+        target = task_explorer_target(task)
+        if target is None:
+            messagebox.showwarning("提示", "未找到该影片的文件或所在目录：%s" % (task.get("video_path") or ""))
+            return
+        open_in_explorer(target)
+
+    def show_field_sources(self) -> None:
+        """只读查看选中任务关联作品的字段来源、采用值、采用原因与冲突。"""
+        task = self._selected_task()
+        if task is None:
+            messagebox.showinfo("提示", "请先在任务列表中选中一部影片")
+            return
+        wid = str(task.get("work_id") or "").strip()
+        if not wid:
+            messagebox.showinfo("提示", "该任务尚未关联作品，暂无字段来源记录")
+            return
+        try:
+            work = workstore.load_work(self.store, wid)
+        except Exception as exc:  # noqa: BLE001 - 只读查看失败不改动任何数据
+            messagebox.showwarning("提示", "读取字段来源失败：%s" % exc)
+            return
+        if work is None:
+            messagebox.showinfo("提示", "未找到作品记录：%s" % wid)
+            return
+
+        report = work.merge_report or {}
+        fields = report.get("fields") or {}
+        conflicts = report.get("conflicts") or {}
+        lines: List[str] = [
+            "作品：%s" % (work.title or "（无标题）"),
+            "work_id：%s" % wid,
+            "番号：%s    数据源：%s" % (work.number or "（无）", "、".join(report.get("providers") or []) or "（无）"),
+            "规则摘要：%s" % (report.get("rules_digest") or "（无）"),
+            "",
+            "== 最终采用值与采用原因 ==",
+        ]
+        if fields:
+            for fld in sorted(fields):
+                item = fields.get(fld) or {}
+                lines.append("[%s] 采用=%s  来源=%s  原因=%s" % (
+                    fld, item.get("selected"), item.get("selected_provider") or "（无）",
+                    item.get("reason") or "（未记录）"))
+                for src in item.get("sources") or []:
+                    lines.append("    · %s(p%s)：%s%s" % (
+                        src.get("provider"), src.get("priority"), src.get("value"),
+                        "  ← 采用" if src.get("selected") else ""))
+        else:
+            lines.append("（无合并报告，单源任务可在下方查看原始字段来源）")
+        lines.extend(["", "== 冲突记录 =="])
+        if conflicts:
+            for fld, values in conflicts.items():
+                lines.append("%s：%s" % (fld, values))
+        else:
+            lines.append("（无冲突）")
+        lines.extend(["", "== 各源原始值（field_sources） =="])
+        for fld in sorted(work.field_sources):
+            lines.append("[%s]" % fld)
+            for src in work.field_sources[fld]:
+                lines.append("    · %s(p%s)：%s" % (src.provider, src.priority, src.value))
+        if not work.field_sources:
+            lines.append("（无）")
+
+        win = tk.Toplevel(self)
+        win.title("字段来源与冲突（只读）")
+        win.geometry("860x620")
+        text = tk.Text(win, wrap="none")
+        scroll = ttk.Scrollbar(win, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        text.insert("1.0", "\n".join(lines))
+        text.configure(state="disabled")
+        ttk.Button(win, text="关闭", command=win.destroy).pack(fill="x", pady=6)
 
     def _failure_detail_text(self, task: Dict[str, Any]) -> str:
         return (
@@ -4598,6 +5963,8 @@ class ScraperApp(tk.Tk):
     def _start_preview(self, item: SearchResult, ctx: str) -> None:
         url = item.image or ""
         self._preview_ctx[ctx] = item.id
+        self._set_preview_source(ctx, source_url=url,
+                                 task=self._selected_task() if ctx == "batch" else None)
         if not url:
             self._set_preview_image(ctx, None, "无封面" if ctx == "batch" else "封面预览")
             return
@@ -4632,9 +5999,14 @@ class ScraperApp(tk.Tk):
 
     def _set_preview_image(self, ctx: str, image, text: str = "封面预览") -> None:
         label = self.lbl_cover1 if ctx == "tab1" else self.lbl_cover2
+        sources = getattr(self, "_preview_sources", None)
+        if sources is None:
+            sources = self._preview_sources = {}
+        info = sources.setdefault(ctx, {})
+        info["image"] = image
         try:
             if image is None:
-                label.configure(image="", text=text)
+                label.configure(image="", text=text, cursor="arrow")
                 self._preview_photos.pop(ctx, None)
                 return
             max_w, max_h = (220, 310) if ctx == "tab1" else (140, 200)
@@ -4642,13 +6014,217 @@ class ScraperApp(tk.Tk):
             thumb.thumbnail((max_w, max_h))
             photo = ImageTk.PhotoImage(thumb)
             self._preview_photos[ctx] = photo
-            label.configure(image=photo, text="")
+            label.configure(image=photo, text="", cursor="hand2")
         except tk.TclError:
             pass
 
+    def _set_preview_source(self, ctx: str, *, source_url: str = "",
+                            poster_path: str = "", task=None) -> None:
+        info = self._preview_sources.setdefault(ctx, {})
+        info["source_url"] = str(source_url or "")
+        info["poster_path"] = str(poster_path or "")
+        info["task"] = task
+
     def _clear_preview(self, ctx: str) -> None:
         self._preview_ctx[ctx] = None
+        self._preview_sources.pop(ctx, None)
         self._set_preview_image(ctx, None)
+
+    # ------------------------------------------------------------------ Poster 手工裁切
+    def _poster_crop_source_image(self, info: Dict[str, Any]):
+        """手工裁切原图：已整理影片优先取无水印、未裁切的干净底图。"""
+        poster_path = str(info.get("poster_path") or "")
+        if poster_path:
+            try:
+                clean = watermark_original_path(poster_path)
+                if clean.is_file():
+                    orig = load_image_file(clean)
+                    if orig is not None:
+                        return orig
+            except OSError:
+                pass
+        return info.get("image")
+
+    def _poster_target_info(self, ctx: str):
+        """返回当前预览对应的 (poster_path, video_path, source_url)。"""
+        info = self._preview_sources.get(ctx, {})
+        poster_path = str(info.get("poster_path") or "")
+        task = info.get("task") or self._selected_task()
+        if not poster_path and task:
+            out = str(task.get("output_path") or "")
+            if out:
+                base = Path(out)
+                base = base if base.is_dir() else base.parent
+                candidate = base / "poster.jpg"
+                if candidate.is_file():
+                    poster_path = str(candidate)
+        video_path = str((task or {}).get("video_path") or "")
+        source_url = str(info.get("source_url") or "")
+        if not source_url and poster_path:
+            source_url = "derived:local:" + poster_path
+        return poster_path, video_path, source_url
+
+    def _poster_watermark_resolution_text(self, probe_source: str) -> str:
+        """获取用于右下角分辨率角标的简短规格（优先复用已登记媒体宽高）。"""
+        if not probe_source:
+            return ""
+        try:
+            st = Path(probe_source).stat()
+            cache_key = (str(probe_source), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            cache_key = (str(probe_source), 0, 0)
+        cached_text = self._resolution_text_cache.get(cache_key)
+        if cached_text:
+            return cached_text
+        text = ""
+        try:
+            row = None
+            try:
+                row = self.store.query_one(
+                    "SELECT width, height FROM media_files WHERE path=?", (str(probe_source),)
+                )
+            except Exception:  # noqa: BLE001
+                row = None
+            if row and int(row.get("width") or 0) > 0 and int(row.get("height") or 0) > 0:
+                text = poster_watermarks.resolution_label(row["width"], row["height"])
+            else:
+                from .media_info import probe_video
+                probe = probe_video(probe_source, timeout=5.0)
+                if probe.ok:
+                    text = poster_watermarks.resolution_label(probe.width, probe.height)
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text:
+            cache = self._resolution_text_cache
+            cache[cache_key] = text
+            while len(cache) > 64:
+                cache.pop(next(iter(cache)))
+        return text
+
+    def _poster_crop_default_watermark(self, probe_source: str = "") -> dict:
+        """弹窗打开时预填当前设置页应有的水印状态（便于直接勾选/取消覆盖）。"""
+        wm_cfg = poster_watermarks.poster_watermark_from_settings(self.app_config.library)
+        base_labels = None
+        try:
+            if probe_source:
+                from .video_attributes import attributes_for_video
+                base_labels = attributes_for_video(probe_source).watermark_labels
+        except Exception:  # noqa: BLE001
+            base_labels = None
+        quick = poster_watermarks.resolve_watermark_labels(
+            Path(probe_source or "").stem, wm_cfg, base_labels=base_labels
+        )
+        return {
+            "custom_text": "",
+            "quick_labels": quick,
+            "resolution": bool(wm_cfg.get("resolution")),
+        }
+
+    def _write_cropped_poster_to_library(self, poster_path: str, final_img,
+                                         video_path: str = "",
+                                         watermark_override: Optional[dict] = None) -> None:
+        """手工裁切后立即更新已整理影片的 poster.jpg；旧文件备份，干净底图保留原图。"""
+        target = Path(poster_path)
+        try:
+            try:
+                backup_dir = cache_dir() / "poster_backups"
+                if target.is_file():
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    shutil.copy2(target, backup_dir / ("%s_%s.jpg" % (target.stem, stamp)))
+            except OSError as exc:  # noqa: BLE001
+                self._log("备份旧 Poster 失败（仍继续写入）：%s" % exc)
+            clean_path = watermark_original_path(target)
+            orig_clean = load_image_file(clean_path) if clean_path.is_file() else None
+            probe_source = video_path or str(target)
+            if watermark_override is not None:
+                wm = poster_crops.normalize_watermark(watermark_override)
+                labels = wm["quick_labels"]
+                custom_text = wm["custom_text"]
+                want_resolution = wm["resolution"]
+            else:
+                labels = []
+                try:
+                    from .video_attributes import attributes_for_video
+                    base = attributes_for_video(probe_source)
+                    labels = poster_watermarks.resolve_watermark_labels(
+                        Path(probe_source).stem,
+                        poster_watermarks.poster_watermark_from_settings(self.app_config.library),
+                        base_labels=base.watermark_labels,
+                    )
+                except Exception:  # noqa: BLE001
+                    labels = []
+                custom_text = ""
+                want_resolution = bool(
+                    getattr(self.app_config.library, "poster_watermark_resolution", False)
+                )
+            res_text = self._poster_watermark_resolution_text(probe_source) if want_resolution else ""
+            custom_list = poster_watermarks.parse_custom_labels(custom_text)
+            save_poster_with_watermark(final_img, target, labels, resolution=res_text,
+                                       custom_text=custom_list)
+            if orig_clean is not None:
+                save_jpeg(orig_clean, clean_path)
+            shown = labels + custom_list + ([res_text] if res_text else [])
+            self._log("已按手工裁切重新生成最终 Poster：%s（水印：%s）" % (
+                target.name, " + ".join(shown) or "无"))
+        except Exception as exc:  # noqa: BLE001
+            self._log("手工裁切写入 Poster 失败（旧文件保留）：%s" % exc)
+            messagebox.showwarning("写入失败", "无法更新 Poster：%s" % exc, parent=self)
+
+    def _open_poster_crop_dialog(self, ctx: str) -> None:
+        """点击封面预览打开原图裁切编辑器；保存后自动生成最终 Poster。"""
+        info = self._preview_sources.get(ctx, {})
+        image = self._poster_crop_source_image(info)
+        if image is None:
+            messagebox.showinfo("提示", "当前没有可裁切的封面原图，请等待封面加载完成。", parent=self)
+            return
+        poster_path, video_path, source_url = self._poster_target_info(ctx)
+        saved = poster_crops.get_manual_crop(source_url) if source_url else None
+        initial_box = saved["box"] if saved else None
+        aspect = saved["aspect"] if saved else ""  # 无记录时由裁切弹窗按竖版海报/宽图决定默认比例
+        initial_watermark = (saved.get("watermark") if saved else None) or \
+            self._poster_crop_default_watermark(video_path or poster_path or source_url)
+
+        def on_save(box, aspect_label, watermark):
+            if source_url:
+                poster_crops.save_manual_crop(source_url, box, aspect_label,
+                                              watermark=watermark)
+            cropped = crop_poster_by_box(image, box)
+            if cropped is None:
+                return
+            wm = poster_crops.normalize_watermark(watermark)
+            res_text = self._poster_watermark_resolution_text(
+                video_path or poster_path or ""
+            ) if wm["resolution"] else ""
+            custom_list = poster_watermarks.parse_custom_labels(wm["custom_text"])
+            preview = apply_poster_watermark(cropped, wm["quick_labels"],
+                                             resolution=res_text, custom_text=custom_list)
+            self._set_preview_image(ctx, preview)
+            if poster_path:
+                self._write_cropped_poster_to_library(poster_path, cropped, video_path,
+                                                      watermark_override=wm)
+            shown = wm["quick_labels"] + custom_list + ([res_text] if res_text else [])
+            self.var_status.set("已保存手工裁切与自定义水印，最终 Poster 已生成")
+            self._log("已保存 Poster 手工裁切区域（比例：%s；水印：%s；原图未修改）" % (
+                aspect_label, " + ".join(shown) or "无"))
+
+        def on_reset():
+            if source_url:
+                poster_crops.delete_manual_crop(source_url)
+            self._set_preview_image(ctx, image)
+            if poster_path:
+                try:
+                    clean = watermark_original_path(Path(poster_path))
+                    base = load_image_file(clean) if clean.is_file() else image
+                except OSError:
+                    base = image
+                self._write_cropped_poster_to_library(poster_path, base, video_path)
+            self.var_status.set("已恢复原始 Poster（不裁切）")
+            self._log("已清除 Poster 手工裁切区域与自定义水印，恢复数据源原图")
+
+        PosterCropDialog(self, image, initial_box=initial_box, aspect=aspect,
+                         watermark=initial_watermark, source_url=source_url,
+                         on_save=on_save, on_reset=on_reset)
 
     def do_search1(self) -> None:
         if self._busy:
@@ -4768,6 +6344,8 @@ class ScraperApp(tk.Tk):
         self._busy = True
         self.var_status.set("正在抓取详情并写入：%s …" % item.title)
         self._update_action_state()
+        crop_poster_from_fanart = bool(self.var_crop_from_fanart.get())
+        nfo_filter = self.current_nfo_filter()
 
         def worker():
             try:
@@ -4781,7 +6359,10 @@ class ScraperApp(tk.Tk):
                         self.q.put(("log", "已取消写入"))
                         return
                     overwrite = (mode == "overwrite")
-                result = write_assets(provider, meta, folder, overwrite=overwrite, log=self._emit_log)
+                result = write_assets(provider, meta, folder, overwrite=overwrite,
+                                      log=self._emit_log,
+                                      crop_poster_from_fanart=crop_poster_from_fanart,
+                                      nfo_filter=nfo_filter)
                 self.q.put(("log", "刮削完成：%s → %s（写入 %d，保留 %d，缺失 %d）" % (
                     result.plan.base_name, folder, len(result.written), len(result.skipped), len(result.missing))))
             except Exception as exc:  # noqa: BLE001
@@ -4886,7 +6467,12 @@ class ScraperApp(tk.Tk):
         open_in_explorer(out)
 
     def refresh_all(self) -> None:
+        self._dashboard_dirty = False
+        self._failures_dirty = False
+        self._actors_dirty = False
         self._refresh_dashboard()
+        self._last_failures_refresh = time.monotonic()
+        self._last_actors_refresh = self._last_failures_refresh
         self.refresh_batch_tree()
         self.refresh_failures()
         self.refresh_actors()
@@ -4910,6 +6496,9 @@ class ScraperApp(tk.Tk):
                 self.profile_box.configure(state="disabled" if busy else "readonly")
             self.btn_retry_network.configure(state="disabled" if busy else "normal")
             self.btn_export_csv.configure(state="disabled" if busy else "normal")
+            btn_clear_failures = getattr(self, "btn_clear_failures", None)
+            if btn_clear_failures is not None:
+                btn_clear_failures.configure(state="disabled" if busy else "normal")
             self.provider_box.configure(state="disabled" if busy else "readonly")
             self.btn_search1.configure(state="disabled" if busy else "normal")
             self.btn_scrape1.configure(state="normal" if (not busy and self.tree1.selection()) else "disabled")
@@ -4924,6 +6513,9 @@ class ScraperApp(tk.Tk):
             self.btn_error_detail.configure(state="normal" if has_fail_sel else "disabled")
             task = self._selected_task()
             task_confirm = task is not None and task.get("status") == STATUS_CONFIRM
+            self.btn_open_detail_dir.configure(state="normal" if task is not None else "disabled")
+            if hasattr(self, "btn_field_sources"):
+                self.btn_field_sources.configure(state="normal" if task is not None else "disabled")
             self.btn_nfo_edit.configure(state="disabled" if busy else "normal")
             self.btn_skip.configure(state="normal" if (not busy and not self._batch_running and task_confirm) else "disabled")
             self.btn_confirm.configure(state="normal" if (

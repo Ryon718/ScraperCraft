@@ -83,7 +83,7 @@ from dataclasses import dataclass as _dataclass, field as _field
 from typing import Any as _Any, Dict as _Dict, List as _List, Optional as _Optional, Tuple as _Tuple
 
 from .config import DEFAULT_MATCH_WEIGHTS as _DEFAULT_WEIGHTS
-from .naming import extract_code as _extract_code, guess_year as _guess_year
+from .naming import canonical_number as _canonical_number, extract_code as _extract_code, guess_year as _guess_year
 
 _DEFAULT_THRESHOLDS = {"auto": 90.0, "confirm": 70.0, "min_evidence": 70.0}
 _DIMENSIONS = ("number", "title", "release_date", "actors", "studio", "runtime")
@@ -236,7 +236,8 @@ def _norm_number(value: _Any) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    return (_extract_code(text) or text.upper())
+    code = _extract_code(text) or text.upper()
+    return _canonical_number(code) or code.upper()
 
 
 def _coerce_query(query_info: _Any) -> _Dict[str, _Any]:
@@ -525,7 +526,8 @@ def query_info_from_text(query: str, code: str = "", year: str = "",
     code_val = _norm_number(code) or _extract_code(text)
     title_val = str(title or "").strip() or text
     year_val = str(year or "").strip() or _guess_year(text)
-    return {"keyword": text, "title": title_val, "code": code_val, "year": year_val}
+    return {"keyword": text, "title": title_val, "code": code_val,
+            "raw_code": str(code or "").strip(), "year": year_val}
 
 
 def make_file_key(video_path: _Any) -> str:

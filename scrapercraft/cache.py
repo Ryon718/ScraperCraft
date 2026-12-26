@@ -30,7 +30,9 @@ DEFAULT_TTL_SECONDS = 24 * 3600
 # v3：poster_urls / fanart_candidates 属于 Provider 选图逻辑的产物，会随插件实现变化。
 # 旧版本缓存把竖版海报 URL 固化进元数据，插件改用横版背景图后仍命中旧缓存，
 # 导致新选图逻辑长期不生效。提升版本让历史缓存自动失效。
-_CACHE_VERSION = 3
+# v4：Provider 实现指纹纳入插件源码摘要（番号/国家/演员过滤/搜索逻辑等任何改动都会换键），
+# 避免插件升级后继续命中旧元数据缓存。
+_CACHE_VERSION = 5  # v5：external_ids 兼容 dict/list 并保留 dmm 等值
 
 
 def options_fingerprint(options: Any) -> str:
@@ -61,6 +63,14 @@ def provider_fingerprint(provider: Any) -> str:
                 payload[name] = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
             except (TypeError, ValueError):
                 payload[name] = repr(value)
+    try:
+        import inspect
+        source_file = inspect.getsourcefile(type(provider)) or ""
+        if source_file and os.path.isfile(source_file):
+            with open(source_file, "rb") as fh:
+                payload["_source"] = hashlib.sha1(fh.read(1024 * 1024)).hexdigest()[:16]
+    except Exception:  # noqa: BLE001 - 取不到源码（如冻结内置源）时退化为仅类级策略
+        pass
     try:
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     except (TypeError, ValueError):
@@ -259,6 +269,32 @@ def _fanart_from_list(items: Any) -> List[ImageCandidate]:
     return out
 
 
+def _external_ids_to_list(value: Any) -> List[Dict[str, str]]:
+    """兼容 Provider 的 dict / list 两种 external_ids 写法，统一缓存为 list。"""
+    out: List[Dict[str, str]] = []
+    if isinstance(value, dict):
+        pairs = [(str(k), v) for k, v in value.items()]
+    elif isinstance(value, (list, tuple)):
+        pairs = []
+        for item in value:
+            if isinstance(item, dict):
+                pairs.append((str(item.get("provider") or ""), item))
+            else:
+                pairs.append(("", item))
+    else:
+        pairs = []
+    for key, item in pairs:
+        if isinstance(item, dict):
+            provider = str(item.get("provider") or key or "").strip()
+            ext_id = str(item.get("id") or item.get("external_id") or "").strip()
+            url = str(item.get("url") or "")
+        else:
+            provider, ext_id, url = key.strip(), str(item or "").strip(), ""
+        if provider and ext_id:
+            out.append({"provider": provider, "id": ext_id, "url": url})
+    return out
+
+
 def metadata_to_dict(meta: Metadata) -> Dict[str, Any]:
     data: Dict[str, Any] = {}
     for f in dataclasses.fields(meta):
@@ -266,7 +302,7 @@ def metadata_to_dict(meta: Metadata) -> Dict[str, Any]:
         if f.name == "fanart_candidates":
             data[f.name] = _fanart_to_list(value)
         elif f.name == "external_ids":
-            data[f.name] = [dict(x) for x in (value or []) if isinstance(x, dict)]
+            data[f.name] = _external_ids_to_list(value)
         elif f.name == "image_meta":
             data[f.name] = dict(value) if isinstance(value, dict) else {}
         elif f.name == "extra":
@@ -291,11 +327,10 @@ def metadata_from_dict(data: Dict[str, Any]) -> Metadata:
                       "aka", "tags", "poster_urls"):
             kwargs[name] = [str(x) for x in (value or [])]
         elif name == "external_ids":
-            out: List[Dict[str, str]] = []
-            for item in (value or []):
-                if isinstance(item, dict):
-                    out.append({str(k): ("" if v is None else str(v)) for k, v in item.items()})
-            kwargs[name] = out
+            # dict 是旧缓存/插件可能写入的格式，统一转为 list[dict]
+            if isinstance(value, dict):
+                value = [{"provider": k, "id": v} for k, v in value.items()]
+            kwargs[name] = _external_ids_to_list(value)
         elif name in ("image_meta", "extra"):
             kwargs[name] = dict(value) if isinstance(value, dict) else {}
         elif name == "rating":

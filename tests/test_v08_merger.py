@@ -97,14 +97,16 @@ class GroupCandidatesTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertIn("year_conflict", groups[0].conflict_flags)
 
-    def test_weak_contains_same_year(self):
+    def test_contains_same_year_not_grouped(self):
+        # v1.1 Q8：已删除“标题互相包含 + 同年”的弱分组规则。《流浪地球》与
+        # 《流浪地球2》是不同作品，不得仅因标题包含关系进入同一合并组。
         items = [
             SearchResult(provider="a", id="1", title="流浪地球", year="2019"),
             SearchResult(provider="b", id="2", title="流浪地球2", year="2019"),
         ]
         groups = group_candidates(items)
-        self.assertEqual(len(groups), 1)
-        self.assertTrue(groups[0].weak)
+        self.assertEqual(len(groups), 2)
+        self.assertFalse(any(g.weak for g in groups))
 
     def test_contains_different_year_not_grouped(self):
         items = [

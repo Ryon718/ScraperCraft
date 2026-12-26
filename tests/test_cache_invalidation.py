@@ -70,6 +70,35 @@ class CacheInvalidationTests(unittest.TestCase):
         fp2 = provider_fingerprint(p)
         self.assertNotEqual(fp1, fp2, "图片策略变化必须改变 Provider 指纹")
 
+    def test_provider_fingerprint_changes_with_plugin_source(self):
+        import importlib.util
+        import sys
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            plugin = Path(d) / "plugin_x.py"
+            code = "class P:\n    key = 'x'\n    display_name = 'X'\n"
+            plugin.write_text(code, encoding="utf-8")
+
+            def load(name):
+                spec = importlib.util.spec_from_file_location(name, plugin)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[name] = module
+                spec.loader.exec_module(module)
+                self.addCleanup(lambda: sys.modules.pop(name, None))
+                return module.P()
+
+            fp1 = provider_fingerprint(load("plugin_x_1"))
+            # 模拟插件升级（番号/国家/演员过滤等逻辑修改），即使未改图片策略也要换键
+            plugin.write_text(code + "\n# changed implementation\n", encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("plugin_x_2", plugin)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["plugin_x_2"] = module
+            self.addCleanup(lambda: sys.modules.pop("plugin_x_2", None))
+            spec.loader.exec_module(module)
+            fp2 = provider_fingerprint(module.P())
+            self.assertNotEqual(fp1, fp2, "插件源码变化必须改变 Provider 指纹")
+
     def test_metadata_cache_invalidated_when_provider_policy_changes(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

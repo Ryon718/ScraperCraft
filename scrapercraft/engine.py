@@ -15,7 +15,7 @@ from __future__ import annotations
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .config import (
     LIBRARY_ASSETS,
@@ -24,13 +24,18 @@ from .config import (
     LIBRARY_POSTER,
     LIBRARY_THUMB,
 )
+from . import nfo_filters, poster_sources
 from .errors import UnsupportedUrlError
 from .images import (
+    crop_fanart_to_poster,
+    crop_poster_by_box,
+    crop_poster_right,
     decode_image,
     load_image_file,
     make_thumb,
     make_thumbnail,
     save_jpeg,
+    save_poster_with_watermark,
     validate_image_bytes,
 )
 from .models import ImageCandidate, Metadata
@@ -42,6 +47,7 @@ from .providers.base import (
     provider_image_role_aliases,
     provider_image_role_rules,
     provider_optional_image_roles,
+    provider_poster_crop_anchor,
 )
 
 MAX_BASENAME = 100
@@ -100,10 +106,16 @@ def fetch_meta(provider: BaseProvider, subject_id: str) -> Metadata:
     return meta
 
 
-def _fetch_first_image(provider: BaseProvider, urls: List[str],
-                       log: Callable[[str], None], label: str,
-                       role: str = "poster", meta: Optional[Metadata] = None):
+def _fetch_first_image_with_url(provider: BaseProvider, urls: List[str],
+                                log: Callable[[str], None], label: str,
+                                role: str = "poster", meta: Optional[Metadata] = None,
+                                allow_any_poster_ratio: bool = False):
+    """返回第一张通过严格校验的 (图像, 原始 URL)；不裁切、不改比例。"""
     role_rules = provider_image_role_rules(provider, meta)
+    if allow_any_poster_ratio and role == "poster":
+        # 数据源原始海报可横可竖：仅放宽宽高比，仍严格校验格式/尺寸/像素上限
+        role_rules = dict(role_rules)
+        role_rules["poster"] = (0.25, 4.0, False)
     referer = str(getattr(meta, "detail_url", "") or "") if meta is not None else ""
     for url in urls:
         if not url:
@@ -117,8 +129,19 @@ def _fetch_first_image(provider: BaseProvider, urls: List[str],
         if not checked.ok:
             log("%s校验未通过（%s），已丢弃" % (label, checked.reason))
             continue
-        return checked.image
-    return None
+        return checked.image, str(url)
+    return None, ""
+
+
+def _fetch_first_image(provider: BaseProvider, urls: List[str],
+                       log: Callable[[str], None], label: str,
+                       role: str = "poster", meta: Optional[Metadata] = None,
+                       allow_any_poster_ratio: bool = False):
+    image, _url = _fetch_first_image_with_url(
+        provider, urls, log, label, role=role, meta=meta,
+        allow_any_poster_ratio=allow_any_poster_ratio,
+    )
+    return image
 
 
 def _candidate_urls(candidates: Any) -> List[str]:
@@ -149,16 +172,125 @@ def _copy_alias_file(src: Path, dst: Path) -> bool:
         return False
 
 
+def _crop_poster_from_fanart(fanart_img, anchor: str, log: Callable[[str], None]):
+    """无合格竖版 Poster 时的兜底：从横版 Fanart 裁切竖版（不修改传入图像）。"""
+    try:
+        cropped = crop_fanart_to_poster(fanart_img, anchor=anchor)
+    except Exception as exc:  # noqa: BLE001 - 裁切失败不影响其他资源
+        log("从横版 Fanart 裁切海报失败：%s" % exc)
+        return None
+    if cropped is None:
+        log("横版 Fanart 尺寸/方向不满足裁切条件（需横版且裁切后短边≥150），保持无 Poster")
+        return None
+    return cropped
+
+
+def _fetch_poster_source(provider: BaseProvider, meta: Metadata, log: Callable[[str], None]):
+    """获取数据源提供的原始海报：官方无水印原图优先，JAVDB 水印封面仅作兜底。
+
+    不主动改变图片比例、不裁切；返回 (图像, 原图 URL)。
+    """
+    original_urls = [str(u or "").strip() for u in (meta.poster_urls or []) if str(u or "").strip()]
+    poster_urls = poster_sources.order_poster_candidates(original_urls)
+    if poster_urls != original_urls:
+        log("Poster 候选已调整为无水印官方原图优先（JAVDB 带站名水印封面仅作兜底）")
+    poster_img, poster_url = _fetch_first_image_with_url(
+        provider, poster_urls, log, "海报", meta=meta, allow_any_poster_ratio=True,
+    )
+    if poster_img is not None:
+        if poster_sources.is_watermarked_cover(poster_url):
+            log("当前 Poster 来源为 %s；建议在预览页点击封面裁切右侧正面，"
+                "或启用 JavBus / FANZA 多源获取官方竖版海报" % poster_sources.describe_poster_source(poster_url))
+        return poster_img, poster_url
+    fanart_urls = _candidate_urls(meta.fanart_candidates)[:3]
+    if fanart_urls:
+        log("未获取到独立竖版海报，改用数据源主图原图（不裁切、不改比例）")
+        poster_img, poster_url = _fetch_first_image_with_url(
+            provider, fanart_urls, log, "海报原图", meta=meta, allow_any_poster_ratio=True,
+        )
+        return poster_img, poster_url
+    return None, ""
+
+
+def _resolve_final_poster(poster_img, source_url: str, log: Callable[[str], None], *,
+                          auto_crop_right: bool = False, crop_box=None):
+    """决定最终 Poster：手工裁切 > 自动裁切右边开关 > 原始海报（不裁切）。
+
+    返回 (最终图像, 是否发生裁切)。传入的原图对象与磁盘文件始终不变。
+    """
+    box = crop_box
+    if box is None and source_url:
+        try:
+            from .poster_crops import get_manual_crop
+            saved = get_manual_crop(source_url)
+            if saved:
+                box = saved["box"]
+        except Exception as exc:  # noqa: BLE001 - 持久化损坏不影响刮削
+            log("读取手工裁切区域失败，按默认策略处理：%s" % exc)
+    if box is not None:
+        cropped = crop_poster_by_box(poster_img, box)
+        if cropped is not None:
+            log("已按手工选择区域生成最终 Poster（%dx%d；原图未修改）" % cropped.size)
+            return cropped, True
+        log("手工裁切区域无效或过小，保留原始海报")
+    if auto_crop_right:
+        cropped = crop_poster_right(poster_img)
+        if cropped is None:
+            log("自动裁切右边不可用（裁切后尺寸过小），保留原始海报")
+            return poster_img, False
+        if cropped.size != poster_img.size:
+            log("已按右侧自动裁切生成最终 Poster（%dx%d；原图未修改）" % cropped.size)
+            return cropped, True
+        log("原始海报已是竖版比例，自动裁切右边不改动原图")
+        return cropped, False
+    return poster_img, False
+
+
+def _finalize_poster_watermark(poster_img, poster_path, labels, log: Logger,
+                               resolution: Optional[str] = None,
+                               custom_text: Optional[Any] = None) -> None:
+    """最后一步：只替换 poster.jpg；失败时保留已写好的无水印海报，不影响刮削。"""
+    from .poster_watermarks import parse_custom_labels
+    parts = [str(x) for x in (labels or []) if str(x or "").strip()]
+    custom = parse_custom_labels(custom_text)
+    parts.extend(custom)
+    res_text = str(resolution or "").strip()
+    if res_text:
+        parts.append(res_text)
+    if not parts or poster_img is None:
+        return
+    try:
+        save_poster_with_watermark(poster_img, poster_path, labels, resolution=res_text,
+                                   custom_text=custom)
+        log("海报已添加水印：%s" % " + ".join(parts))
+    except Exception as exc:  # noqa: BLE001 - 水印是附加功能，绝不破坏已有图片
+        log("海报水印失败，保留无水印海报：%s" % exc)
+
+
 def write_assets(provider: BaseProvider, meta: Metadata, directory,
                  overwrite: bool = False, log: Logger = None,
                  season: Optional[int] = None,
                  episode: Optional[int] = None,
-                 lockdata: bool = True) -> ScrapeResult:
+                 lockdata: bool = True,
+                 watermark_labels: Optional[Sequence[Any]] = None,
+                 crop_poster_from_fanart: bool = False,
+                 poster_crop_box: Optional[Sequence[float]] = None,
+                 watermark_resolution: Optional[str] = None,
+                 watermark_custom_text: Optional[Any] = None,
+                 nfo_filter: Optional[Any] = None) -> ScrapeResult:
     """写 NFO 与三张图。overwrite=False 时保留已存在的同名文件。
 
+    Poster 默认取数据源原始海报（不裁切、不改比例）；``crop_poster_from_fanart``
+    为“自动裁切右边”开关（兼容旧参数名），``poster_crop_box`` 为手工裁切区域，
+    优先级：手工裁切 > 自动裁切右边 > 原始海报。
+
     lockdata=True 时 NFO 写入 <lockdata>true</lockdata>（防 Emby 在线覆盖本地元数据）。
+    ``nfo_filter`` 为 NFO 内容过滤设置（不写入导演 / 男演员）；仅影响 NFO，不影响图片。
     """
     log = log or (lambda _msg: None)
+    meta, filter_report = nfo_filters.apply_with_report(meta, nfo_filter)
+    for line in nfo_filters.report_lines(filter_report):
+        log(line)
     title = meta.title or meta.original_title or "未命名"
     plan = plan_outputs(directory, title)
     plan.directory.mkdir(parents=True, exist_ok=True)
@@ -198,25 +330,34 @@ def write_assets(provider: BaseProvider, meta: Metadata, directory,
         written.append(str(plan.nfo))
         log("已写入 NFO：%s" % plan.nfo.name)
 
-    # 2) 海报 poster
+    # 2) 海报原图：优先数据源提供的海报原图；无竖版时取数据源主图原图，不裁切、不改比例
     poster_img = None
+    poster_original_img = None
+    poster_written = False
+    poster_source_url = ""
     if plan.poster.exists() and not overwrite:
         skipped.append(str(plan.poster))
         log("海报已存在，保留：%s" % plan.poster.name)
         poster_img = load_image_file(plan.poster)
+        poster_original_img = poster_img
     else:
-        poster_img = _fetch_first_image(provider, list(meta.poster_urls or []), log, "海报",
-                                        meta=meta)
+        poster_img, poster_source_url = _fetch_poster_source(provider, meta, log)
         if poster_img is not None:
+            poster_original_img = poster_img
+            poster_img, _cropped = _resolve_final_poster(
+                poster_img, poster_source_url, log,
+                auto_crop_right=crop_poster_from_fanart, crop_box=poster_crop_box,
+            )
             save_jpeg(poster_img, plan.poster)
+            poster_written = True
             written.append(str(plan.poster))
-            log("已保存海报：%s" % plan.poster.name)
+            log("已保存海报：%s（%dx%d）" % (plan.poster.name, poster_img.width, poster_img.height))
         elif plan.poster.exists():
             poster_img = load_image_file(plan.poster)
             skipped.append(str(plan.poster))
         else:
             missing.append(str(plan.poster))
-            log("未获取到有效海报，跳过 poster")
+            log("未获取到数据源海报原图（poster.jpg）")
 
     # 3) 背景图 fanart（Provider 可声明与 poster 相同复用；否则只使用横版剧照候选）
     fanart_img = None
@@ -227,8 +368,19 @@ def write_assets(provider: BaseProvider, meta: Metadata, directory,
     else:
         alias_src = role_files.get(role_aliases.get("fanart", ""))
         if alias_src is not None:
-            if _copy_alias_file(alias_src, plan.fanart):
-                fanart_img = load_image_file(plan.fanart)
+            copied = False
+            if alias_src == plan.poster and poster_original_img is not None:
+                try:
+                    save_jpeg(poster_original_img, plan.fanart)
+                    fanart_img = poster_original_img
+                    copied = True
+                except OSError:
+                    copied = False
+            else:
+                copied = _copy_alias_file(alias_src, plan.fanart)
+                if copied:
+                    fanart_img = load_image_file(plan.fanart)
+            if copied:
                 written.append(str(plan.fanart))
                 log("已保存背景图（与 %s 相同，数据源策略不缩放/不重编码）：%s" % (
                     alias_src.name, plan.fanart.name))
@@ -252,6 +404,20 @@ def write_assets(provider: BaseProvider, meta: Metadata, directory,
             else:
                 missing.append(str(plan.fanart))
                 log("未找到可用的横版剧照，跳过 fanart（不伪造）")
+
+    # 3.5) 仅当启用“自动裁切右边”且仍无海报原图时，从已获取的横版 Fanart 右侧裁切兜底
+    if (poster_img is None and fanart_img is not None and crop_poster_from_fanart
+            and not plan.poster.exists()):
+        anchor = provider_poster_crop_anchor(provider, meta)
+        cropped = _crop_poster_from_fanart(fanart_img, anchor, log)
+        if cropped is not None:
+            save_jpeg(cropped, plan.poster)
+            poster_img = cropped
+            poster_written = True
+            written.append(str(plan.poster))
+            missing = [p for p in missing if str(p) != str(plan.poster)]
+            log("已从横版 Fanart 右侧裁切生成海报：%s（锚点：%s，%dx%d；原 Fanart 未修改）" % (
+                plan.poster.name, anchor, cropped.width, cropped.height))
 
     # 4) 缩略图 thumb（Provider 可声明与 poster/fanart 相同复用；否则按原规则缩放）
     if plan.thumb.exists() and not overwrite:
@@ -281,6 +447,12 @@ def write_assets(provider: BaseProvider, meta: Metadata, directory,
                 missing.append(str(plan.thumb))
                 log("缺少可用于生成缩略图的底图，跳过 thumb")
 
+    # 5) 水印统一在所有角色文件写完后再处理：fanart / thumb 的别名复制与上一步
+    #    都使用无水印底图，只有最终 poster.jpg 被替换成带水印版本。
+    if poster_written:
+        _finalize_poster_watermark(poster_img, plan.poster, watermark_labels, log,
+                                   resolution=watermark_resolution,
+                                   custom_text=watermark_custom_text)
     return ScrapeResult(plan=plan, written=written, skipped=skipped,
                         missing=missing, meta=meta)
 
@@ -296,6 +468,7 @@ class LibraryAssetsResult:
     poster_ok: bool = False
     fanart_ok: bool = False
     thumb_ok: bool = False
+    poster_cropped: bool = False
 
 
 def _fetch_landscape_image(provider: BaseProvider, urls: List[str],
@@ -347,15 +520,28 @@ def required_library_assets(provider: Any = None, meta: Optional[Metadata] = Non
 def write_library_assets(provider: BaseProvider, meta: Metadata, directory,
                          log: Logger = None, season: Optional[int] = None,
                          episode: Optional[int] = None,
-                         lockdata: bool = True) -> LibraryAssetsResult:
+                         lockdata: bool = True,
+                         watermark_labels: Optional[Sequence[Any]] = None,
+                         crop_poster_from_fanart: bool = False,
+                         poster_crop_box: Optional[Sequence[float]] = None,
+                         watermark_resolution: Optional[str] = None,
+                         watermark_custom_text: Optional[Any] = None,
+                         nfo_filter: Optional[Any] = None) -> LibraryAssetsResult:
     """按资料库标准命名写入：movie.nfo / poster.jpg / fanart.jpg / thumb.jpg。
 
+    Poster 默认取数据源提供的原始海报（不裁切、不改比例）；``crop_poster_from_fanart``
+    为“自动裁切右边”开关（兼容旧参数名），``poster_crop_box`` 为手工裁切区域，
+    优先级：手工裁切 > 自动裁切右边 > 原始海报。
     与 write_assets 的“标题前缀”命名不同，这里写入固定的 Emby 目录资源名。
     必需项缺失记录在 missing 中，由上层决定是否允许整理；Provider 声明为可选的
     图片角色（optional_image_roles）缺失时只记录在 optional_missing，不伪造文件。
     lockdata=True 时 NFO 写入 <lockdata>true</lockdata>（防 Emby 在线覆盖本地元数据）。
+    ``nfo_filter`` 为 NFO 内容过滤设置（不写入导演 / 男演员）；仅影响 NFO，不影响图片。
     """
     log = log or (lambda _msg: None)
+    meta, filter_report = nfo_filters.apply_with_report(meta, nfo_filter)
+    for line in nfo_filters.report_lines(filter_report):
+        log(line)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     result = LibraryAssetsResult()
@@ -375,23 +561,28 @@ def write_library_assets(provider: BaseProvider, meta: Metadata, directory,
         result.nfo_error = str(exc) or exc.__class__.__name__
         log("NFO 生成失败：%s" % result.nfo_error)
 
-    # 2) 海报 poster.jpg
-    poster_img = _fetch_first_image(provider, list(meta.poster_urls or []), log, "海报",
-                                    meta=meta)
-    if poster_img is not None:
-        save_jpeg(poster_img, directory / LIBRARY_POSTER)
-        result.written.append(str(directory / LIBRARY_POSTER))
-        result.poster_ok = True
-    else:
-        result.missing.append(LIBRARY_POSTER)
-        log("未获取到有效海报（poster.jpg）")
+    # 2) 海报原图：优先数据源提供的海报原图；无竖版时取数据源主图原图，不裁切、不改比例
+    poster_original_img, poster_source_url = _fetch_poster_source(provider, meta, log)
+    poster_img = None
 
     # 3) 背景图 fanart.jpg（Provider 可声明与 poster 相同复用；否则只用横版剧照候选）
     fanart_img = None
     fanart_alias_src = role_files.get(role_aliases.get("fanart", ""))
     if fanart_alias_src is not None:
-        if _copy_alias_file(fanart_alias_src, fanart_path):
-            fanart_img = poster_img if fanart_alias_src == poster_path else load_image_file(fanart_path)
+        # 复用海报原图时必须用未裁切底图，避免 Poster 裁切/手工选区影响 fanart.jpg
+        copied = False
+        if fanart_alias_src == poster_path and poster_original_img is not None:
+            try:
+                save_jpeg(poster_original_img, fanart_path)
+                fanart_img = poster_original_img
+                copied = True
+            except OSError:
+                copied = False
+        else:
+            copied = _copy_alias_file(fanart_alias_src, fanart_path)
+            if copied:
+                fanart_img = poster_original_img if fanart_alias_src == poster_path else load_image_file(fanart_path)
+        if copied:
             result.written.append(str(fanart_path))
             result.fanart_ok = True
             log("背景图 fanart.jpg 与 %s 相同（数据源策略，不缩放/不重编码）" % fanart_alias_src.name)
@@ -415,6 +606,32 @@ def write_library_assets(provider: BaseProvider, meta: Metadata, directory,
             result.missing.append(LIBRARY_FANART)
             log("未找到可用的横版剧照（fanart.jpg，不伪造）")
 
+    # 3.5) 决定最终 poster.jpg：手工裁切 > 自动裁切右边 > 原始海报（不裁切、不改比例）
+    if poster_original_img is not None:
+        poster_img, poster_cropped = _resolve_final_poster(
+            poster_original_img, poster_source_url, log,
+            auto_crop_right=crop_poster_from_fanart, crop_box=poster_crop_box,
+        )
+        save_jpeg(poster_img, poster_path)
+        result.poster_ok = True
+        result.poster_cropped = bool(poster_cropped)
+        result.written.append(str(poster_path))
+    elif fanart_img is not None and crop_poster_from_fanart:
+        # 仅启用自动裁切右边且完全没有海报原图时，从已获取的横版 Fanart 右侧兜底
+        anchor = provider_poster_crop_anchor(provider, meta)
+        cropped = _crop_poster_from_fanart(fanart_img, anchor, log)
+        if cropped is not None:
+            save_jpeg(cropped, poster_path)
+            poster_img = cropped
+            result.poster_ok = True
+            result.poster_cropped = True
+            result.written.append(str(poster_path))
+            log("已从横版 Fanart 右侧裁切生成 poster.jpg（锚点：%s，%dx%d；原 fanart.jpg 未修改）" % (
+                anchor, cropped.width, cropped.height))
+    if not result.poster_ok:
+        result.missing.append(LIBRARY_POSTER)
+        log("未获取到数据源海报原图（poster.jpg）")
+
     # 4) 缩略图 thumb.jpg（Provider 可声明与 poster/fanart 相同复用；否则按原规则生成）
     thumb_alias_src = role_files.get(role_aliases.get("thumb", ""))
     if thumb_alias_src is not None:
@@ -437,6 +654,10 @@ def write_library_assets(provider: BaseProvider, meta: Metadata, directory,
             result.missing.append(LIBRARY_THUMB)
             log("缺少可用于生成缩略图的底图（thumb.jpg）")
 
+    # 5) 水印统一最后处理：fanart / thumb（含别名复制）均基于无水印海报生成。
+    _finalize_poster_watermark(poster_img, poster_path, watermark_labels, log,
+                               resolution=watermark_resolution,
+                               custom_text=watermark_custom_text)
     return result
 
 

@@ -137,6 +137,8 @@ class Work:
     episodes_count: int = 0
     image_meta: Dict[str, Any] = field(default_factory=dict)
     extra: Dict[str, Any] = field(default_factory=dict)
+    # 只读合并仲裁报告：采用值 / 各源原始值 / 采用原因 / 归一结果
+    merge_report: Dict[str, Any] = field(default_factory=dict)
     external_ids: Dict[str, ExternalId] = field(default_factory=dict)
     field_sources: Dict[str, List[FieldSource]] = field(default_factory=dict)
     overrides: Dict[str, UserOverride] = field(default_factory=dict)

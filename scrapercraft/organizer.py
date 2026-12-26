@@ -2,7 +2,7 @@
 """影片整理器：按第一主演建演员目录，每部影片独立文件夹，安全移动。
 
 目录结构：
-    <输出目录>/<第一主演>/<影片标题>/
+    <输出目录>/<第一主演>/<番号 演员名>/
         <原始视频文件名>        （绝不修改视频文件名）
         movie.nfo
         poster.jpg
@@ -12,7 +12,7 @@
 安全原则：
 - 只归入第一主演目录，不复制、不硬链接、不为其他演员创建副本；
 - 第一主演支持“演员别名映射”（原始名 -> 标准目录名）；
-- 目标目录已存在时按策略处理：fail（默认，交人工）/ suffix（片名 (2)）/ overwrite（先备份旧目录）/
+- 目标目录已存在时按策略处理：fail（默认，交人工）/ suffix（番号 演员名 (2)）/ overwrite（先备份旧目录）/
   skip（跳过本片，源文件保留）；图形界面可在冲突时弹窗询问并展示已有目录内容；
 - NFO 与必需图片全部写入并通过校验后，才移动视频；
 - 移动前检查输出目录可写与跨盘剩余空间；跨盘使用分块复制 + 进度回调 + 可取消 + 大小/快速哈希校验；
@@ -26,18 +26,20 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import engine
+from . import engine, nfo_filters, poster_crops, poster_watermarks, source_cleanup, subtitles
 from .config import LIBRARY_ASSETS, VIDEO_EXTS
 from .models import Metadata
-from .naming import sanitize_filename
+from .naming import extract_code, sanitize_filename
 from .providers.base import BaseProvider
 from .taskstore import FAIL_CONFLICT, FAIL_IMAGE, FAIL_MOVE, FAIL_NFO
 
@@ -89,6 +91,10 @@ class OrganizeOutcome:
     detail: str = ""
     rollback: bool = False
     written: List[str] = field(default_factory=list)
+    # 随影片一并移动到目标目录的同名外挂字幕（主名跟随视频重命名；失败时只记日志、源字幕保留）。
+    subtitles: List[str] = field(default_factory=list)
+    # 整理成功后按关键词移入程序回收站（data\auto_deleted）的源目录杂项文件。
+    cleaned_files: List[str] = field(default_factory=list)
     skipped: bool = False
     conflict_decision: str = ""
     # P0 安全状态：失败后源/目标文件是否保留，便于上层记录与人工处理
@@ -123,6 +129,119 @@ def resolve_actor_alias(name: str, aliases=None) -> str:
     return lowered.get(raw.lower(), raw)
 
 
+_SITE_PREFIX_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9-]+\.(?:com|net|org|cn|tv|cc|me|xyz|top|vip|io|la|info|biz)[@._\-\s]*",
+    re.I,
+)
+_CODE_CANDIDATE_RE = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$")
+# 欧美数据源的「厂牌.年份.月份.日期」番号（ThePornDB 如 Vixen.26.10.14、AnalIntroductions.26.10.26）。
+# 首段必须是字母开头的厂牌/站点名；后三段为年(2或4位)/月/日，避免把域名、分辨率等误当番号。
+_WESTERN_DATE_CODE_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9]{0,39}"
+    r"\.(?:19|20)?[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01])$"
+)
+_WESTERN_DATE_SEARCH_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"([A-Za-z][A-Za-z0-9]{0,39}"
+    r"\.(?:19|20)?[0-9]{2}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[12][0-9]|3[01]))"
+    r"(?![A-Za-z0-9])"
+)
+
+
+def _extract_western_code(text: Any) -> str:
+    """从文件名中提取欧美「厂牌.日期」番号（如 Vixen.26.10.14），保留原大小写。"""
+    match = _WESTERN_DATE_SEARCH_RE.search(unicodedata.normalize("NFKC", str(text or "")))
+    return match.group(1) if match else ""
+
+
+def _setting_value(settings: Any, name: str, default: Any = None) -> Any:
+    """读取 LibrarySettings / dict 中的字段；None 时返回默认值。"""
+    if settings is None:
+        return default
+    if isinstance(settings, dict):
+        return settings.get(name, default)
+    return getattr(settings, name, default)
+
+
+def clean_output_number(value: Any) -> str:
+    """校验并归一化可作为整理文件名的番号。
+
+    支持 JAV 番号（如 SSIS-001、FC2-PPV-1234567）与欧美数据源的
+    「厂牌.日期」番号（如 Vixen.26.10.14、AnalIntroductions.26.10.26，保留原大小写）；
+    其余含点号或其他非标准形式返回空串。
+    """
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not raw:
+        return ""
+    if "." in raw:
+        return raw if _WESTERN_DATE_CODE_RE.fullmatch(raw) else ""
+    raw = re.sub(r"\s+", "-", raw)
+    if not _CODE_CANDIDATE_RE.fullmatch(raw):
+        return ""
+    if not re.search(r"[A-Za-z]", raw) or not re.search(r"\d", raw):
+        return ""
+    return raw
+
+
+def output_base_number(meta: Metadata, video_path: Any) -> str:
+    """整理文件名使用的番号：优先元数据番号，其次原始文件名中可识别的番号。"""
+    meta_number = clean_output_number(getattr(meta, "number", ""))
+    if meta_number:
+        return meta_number
+    video = Path(video_path)
+    stem = unicodedata.normalize("NFKC", str(video.stem or ""))
+    candidates: List[str] = []
+    if "@" in stem:
+        # 去掉站点前缀：www.98***.com@SSIS-001-C → SSIS-001-C
+        candidates.append(stem.rsplit("@", 1)[-1])
+    candidates.append(stem)
+    for text in candidates:
+        cleaned = _SITE_PREFIX_RE.sub("", text).strip(" @._-")
+        try:
+            from .video_attributes import strip_attribute_markers
+            cleaned = strip_attribute_markers(cleaned)
+        except Exception:  # noqa: BLE001 - 清理失败时保留原文继续识别
+            pass
+        code = clean_output_number(extract_code(cleaned))
+        if not code:
+            code = clean_output_number(_extract_western_code(cleaned))
+        if code:
+            return code
+    return ""
+
+
+def output_video_name(meta: Metadata, video_path: Any, labels: Any = None, *,
+                      rename_by_number: bool = True) -> str:
+    """整理后的视频文件名：<番号><水印后缀><原扩展名>。
+
+    - 去掉番号前的前缀（站点域名 / 发布组等）；
+    - 支持 JAV 番号与欧美「厂牌.日期」番号（如 Vixen.26.10.14 → Vixen.26.10.14-C）；
+    - 水印标签映射：破解 -U、中文字幕 -C、LTX -LTX（顺序 -U-C-LTX）；
+    - 关闭重命名、无可靠番号或无法识别的非标准编号时保留原文件名。
+    """
+    video = Path(video_path)
+    if not rename_by_number:
+        return video.name
+    base = output_base_number(meta, video)
+    if not base:
+        return video.name
+    suffix = poster_watermarks.filename_suffix(labels)
+    stem = sanitize_filename(base + suffix, max_length=150, fallback=base)
+    return stem + video.suffix
+
+
+def subtitle_target_name(subtitle_path: Any, old_video_stem: str, new_video_stem: str) -> str:
+    """字幕随视频重命名：保留语言/格式后缀（如 .zh.ass），仅替换视频主名部分。"""
+    sub = Path(subtitle_path)
+    stem = str(sub.stem or "")
+    suffix = ""
+    if old_video_stem and stem.lower().startswith(str(old_video_stem).lower()):
+        suffix = stem[len(str(old_video_stem)):]
+    target_stem = sanitize_filename(str(new_video_stem) + suffix, max_length=150,
+                                    fallback=str(new_video_stem))
+    return target_stem + sub.suffix
+
+
 def actor_folder_name(meta: Metadata, aliases=None) -> str:
     """取演员列表原始顺序的第一位演员作为目录名；支持别名映射；空/缺失归入“未知演员”。"""
     for item in list(meta.actors or []):
@@ -133,8 +252,19 @@ def actor_folder_name(meta: Metadata, aliases=None) -> str:
     return UNKNOWN_ACTOR
 
 
-def movie_folder_name(meta: Metadata, video_path=None) -> str:
-    """影片目录名：优先使用统一元数据中的影片标题，其次原始文件名。"""
+def movie_folder_name(meta: Metadata, video_path=None, actor_aliases=None) -> str:
+    """影片目录名：优先“番号 演员名”（只取第一位演员，支持别名映射）；
+    缺少番号时回退到影片标题，再回退到原始文件名。不再使用片名作为目录名。"""
+    number = str(getattr(meta, "number", "") or "").strip()
+    actor = ""
+    if number:
+        for item in list(meta.actors or []):
+            name = str(item or "").strip()
+            if name:
+                actor = resolve_actor_alias(name, actor_aliases) or name
+                break
+        name = ("%s %s" % (number, actor)).strip() if actor else number
+        return sanitize_filename(name, max_length=MAX_TITLE_LEN, fallback=FALLBACK_TITLE)
     title = (meta.title or "").strip() or (meta.original_title or "").strip()
     if not title and video_path is not None:
         title = Path(video_path).stem
@@ -142,7 +272,7 @@ def movie_folder_name(meta: Metadata, video_path=None) -> str:
 
 
 def _next_available_target(actor_dir: Path, base_title: str) -> Tuple[str, Path]:
-    """返回当前可用的 (目录名, 路径)：目录名不存在时用原名，否则尝试“片名 (2)”…"""
+    """返回当前可用的 (目录名, 路径)：目录名不存在时用原名，否则尝试“番号 演员名 (2)”…"""
     first = actor_dir / base_title
     if not first.exists():
         return base_title, first
@@ -640,8 +770,10 @@ class OrganizationPlan:
 
 def plan_organization(meta: Metadata, video_path, output_root,
                       actor_aliases: Optional[Dict[str, str]] = None,
-                      conflict_policy: str = "fail") -> OrganizationPlan:
+                      conflict_policy: str = "fail",
+                      nfo_filter: Optional[Any] = None) -> OrganizationPlan:
     """只读计算整理目标目录、冲突、空间与 NFO 差异摘要；不触碰磁盘内容。"""
+    meta, _filter_report = nfo_filters.apply_with_report(meta, nfo_filter)
     plan = OrganizationPlan(conflict_policy=str(conflict_policy or "fail"))
     video = Path(str(video_path or ""))
     out_root = Path(str(output_root or "")) if str(output_root or "").strip() else None
@@ -649,7 +781,7 @@ def plan_organization(meta: Metadata, video_path, output_root,
         plan.note = "未设置整理输出目录"
         return plan
     plan.actor = actor_folder_name(meta, actor_aliases)
-    plan.movie_title = movie_folder_name(meta, video)
+    plan.movie_title = movie_folder_name(meta, video, actor_aliases)
     actor_dir = out_root / plan.actor
     plan.target_dir = actor_dir / plan.movie_title
     try:
@@ -705,17 +837,33 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
                    journal: Any = None,
                    batch_id: str = "",
                    task_id: Optional[int] = None,
-                   work_id: str = "") -> OrganizeOutcome:
+                   work_id: str = "",
+                   attributes: Optional[Any] = None,
+                   crop_poster_from_fanart: bool = False,
+                   poster_watermark: Optional[Any] = None,
+                   nfo_filter: Optional[Any] = None,
+                   protected_paths: Optional[Iterable[Any]] = None) -> OrganizeOutcome:
     """把一部影片刮削结果写入标准目录并移动视频。失败时源文件保留在原位置。
 
     pause 返回 True 时，跨盘复制会在分块之间暂停等待（仍响应 cancel）；
     lock_nfo=True 时 movie.nfo 写入 <lockdata>true</lockdata>。
+    nfo_filter 开启时 NFO 排除导演 / 男演员，目录命名与 NFO 使用同一份过滤后的演员列表。
+    protected_paths 为源目录清理时额外保护的路径（如批量任务中同批次其他待整理影片）。
     """
     log = log or (lambda _msg: None)
+    meta, filter_report = nfo_filters.apply_with_report(meta, nfo_filter)
+    for line in nfo_filters.report_lines(filter_report):
+        log(line)
+    rename_by_number = bool(_setting_value(poster_watermark, "organizer_rename_by_number", True))
+    cleanup_enabled = bool(_setting_value(poster_watermark, "source_cleanup_enabled", False))
+    cleanup_keywords = poster_watermarks.parse_keywords(
+        _setting_value(poster_watermark, "source_cleanup_keywords", []))
+    cleanup_include_videos = bool(
+        _setting_value(poster_watermark, "source_cleanup_include_videos", False))
     video = Path(video_path)
     out_root = Path(output_root) if str(output_root or "").strip() else None
     actor = actor_folder_name(meta, actor_aliases)
-    movie_title = movie_folder_name(meta, video)
+    movie_title = movie_folder_name(meta, video, actor_aliases)
     # Provider 级图片角色策略：只有声明可选角色的数据源（如无独立背景图的站点）
     # 才不强制要求对应资源文件；默认仍为 movie.nfo / poster.jpg / fanart.jpg / thumb.jpg。
     required_assets = engine.required_library_assets(provider, meta)
@@ -810,6 +958,17 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
     except OSError as exc:
         return fail(FAIL_MOVE, "源视频不存在或不可读：%s" % exc)
 
+    # 1.5) 发现同目录外挂字幕（与影片同主名，含 .zh / .chs / .en 等语言后缀）：
+    #      等视频与资源全部落地并校验通过后再一并移动，失败/回滚时不触碰源字幕。
+    sidecar_subtitles: List[Path] = []
+    try:
+        sidecar_subtitles = [item.path for item in subtitles.find_sidecar_subtitles(video)]
+    except Exception as exc:  # noqa: BLE001 - 字幕发现失败不影响影片整理
+        log("查找同名字幕失败（不影响影片整理）：%s" % exc)
+    if sidecar_subtitles:
+        log("发现同名字幕 %d 个（将随影片一并移动）：%s" % (
+            len(sidecar_subtitles), "、".join(p.name for p in sidecar_subtitles)))
+
     # 2) 输出目录可写 + 跨盘剩余空间预检
     try:
         out_root.mkdir(parents=True, exist_ok=True)
@@ -865,8 +1024,72 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
     j_finish(op_stage, "done")
     try:
         # 4) 先把 NFO 与图片写入暂存目录并校验
+        #    影片属性来自原始文件名 / 同名字幕；自定义关键词叠加兼容，水印只在最终 poster 输出阶段应用。
+        if attributes is None:
+            try:
+                from .video_attributes import attributes_for_video
+                attributes = attributes_for_video(video)
+            except Exception:  # noqa: BLE001 - 属性识别失败时按普通影片处理
+                attributes = None
+        wm_cfg = poster_watermarks.poster_watermark_from_settings(poster_watermark)
+        base_labels = getattr(attributes, "watermark_labels", None) if attributes else None
+        saved_manual = None
+        manual_box = None
         try:
-            assets = engine.write_library_assets(provider, meta, staging, log=log, lockdata=lock_nfo)
+            for url in list(getattr(meta, "poster_urls", None) or []):
+                saved = poster_crops.get_manual_crop(url)
+                if saved and saved.get("box"):
+                    saved_manual = saved
+                    manual_box = saved["box"]
+                    log("应用已保存的 Poster 手工裁切区域（比例：%s）" % saved.get("aspect"))
+                    break
+        except Exception:  # noqa: BLE001 - 手工裁切读取失败时回退原图/自动裁切
+            saved_manual = None
+            manual_box = None
+        manual_wm = saved_manual.get("watermark") if saved_manual else None
+        watermark_custom_text = ""
+        if isinstance(manual_wm, dict):
+            # 手工裁切弹窗明确设置了自定义水印：以弹窗状态为准，覆盖设置页关键词规则
+            watermark_labels = list(manual_wm.get("quick_labels") or [])
+            watermark_custom_text = str(manual_wm.get("custom_text") or "")
+            want_resolution = bool(manual_wm.get("resolution"))
+            log("应用已保存的 Poster 自定义水印：%s" % (
+                " + ".join(watermark_labels + ([watermark_custom_text] if watermark_custom_text else [])
+                           + (["分辨率"] if want_resolution else [])) or "无"))
+        else:
+            watermark_labels = poster_watermarks.resolve_watermark_labels(
+                video.stem, wm_cfg, base_labels=base_labels
+            )
+            want_resolution = bool(wm_cfg.get("resolution"))
+        if attributes is not None:
+            attributes.watermark_labels = list(watermark_labels)
+        # 整理后的视频文件名：去掉番号前的前缀，番号后按水印标签追加 -U / -C / -LTX
+        target_video_name = output_video_name(
+            meta, video, watermark_labels, rename_by_number=rename_by_number)
+        if target_video_name != video.name:
+            log("整理后视频文件名：%s（原文件名：%s）" % (target_video_name, video.name))
+        watermark_resolution = ""
+        if want_resolution:
+            try:
+                from .media_info import probe_video
+                probe = probe_video(video)
+                if probe.ok:
+                    watermark_resolution = poster_watermarks.resolution_label(probe.width, probe.height)
+                    log("分辨率水印：%s（%dx%d）" % (
+                        watermark_resolution or "无法归类", probe.width, probe.height))
+                else:
+                    log("分辨率探测跳过（不影响整理）：%s" % probe.reason)
+            except Exception as exc:  # noqa: BLE001 - 可选探测失败绝不影响主流程
+                log("分辨率探测失败（不影响整理）：%s" % exc)
+        try:
+            assets = engine.write_library_assets(provider, meta, staging, log=log,
+                                                 lockdata=lock_nfo,
+                                                 watermark_labels=watermark_labels,
+                                                 crop_poster_from_fanart=crop_poster_from_fanart,
+                                                 poster_crop_box=manual_box,
+                                                 watermark_resolution=watermark_resolution,
+                                                 watermark_custom_text=watermark_custom_text,
+                                                 nfo_filter=nfo_filter)
         except Exception as exc:  # noqa: BLE001
             return fail(FAIL_NFO, "写入元数据时发生异常：%s" % exc)
         if assets.nfo_error:
@@ -904,8 +1127,8 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
             _safe_cleanup_target(target_dir, out_root, actor)
             return fail(FAIL_MOVE, "写入目标目录失败：%s（源文件未移动）" % exc)
 
-        # 7) 移动视频（原文件名不变；跨盘分块复制带进度与取消）
-        target_video = target_dir / video.name
+        # 7) 移动视频（按番号 + 水印后缀重命名；跨盘分块复制带进度与取消）
+        target_video = target_dir / target_video_name
         op_move = j_begin("move_video", src=str(video), dst=str(target_video),
                           size=int(src_size), fingerprint=str(src_fp))
         try:
@@ -986,6 +1209,35 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
                         target_preserved=target_dir.exists(),
                         target_has_only_copy=bool(target_has_video and not src_now))
 
+        # 8.5) 同目录同名字幕随影片一并移动到目标目录，并同步改为新视频主名（保留语言后缀，
+        #      Emby 可直接匹配）。仅在视频与资源全部落地并校验通过后执行；单个字幕移动失败
+        #      只记日志、源字幕保留，不影响已成功的影片整理。
+        moved_subtitles: List[Path] = []
+        for sub_src in sidecar_subtitles:
+            if not sub_src.is_file():
+                log("字幕源文件已不存在，跳过：%s" % sub_src.name)
+                continue
+            sub_name = subtitle_target_name(sub_src, video.stem, target_video.stem)
+            sub_dst = target_dir / sub_name
+            op_sub = j_begin("move_subtitle", src=str(sub_src), dst=str(sub_dst))
+            if sub_dst.exists():
+                j_finish(op_sub, "skipped", "目标目录已存在同名文件")
+                log("目标目录已存在同名字幕，保留源字幕：%s" % sub_src.name)
+                continue
+            try:
+                shutil.move(str(sub_src), str(sub_dst))
+            except OSError as exc:
+                j_finish(op_sub, "failed", str(exc))
+                log("移动同名字幕失败（源字幕保留，不影响影片整理）：%s：%s" % (
+                    sub_src.name, exc))
+                continue
+            j_finish(op_sub, "done", **(_file_metrics(sub_dst) if journal is not None else {}))
+            moved_subtitles.append(sub_dst)
+            if sub_name != sub_src.name:
+                log("字幕随影片重命名：%s → %s" % (sub_src.name, sub_name))
+        if moved_subtitles:
+            log("已随影片移动同名字幕：%s" % "、".join(p.name for p in moved_subtitles))
+
         # 9) 覆盖模式：新影片成功落地并校验通过后，确认旧目录备份未被改动才删除
         if backup_dir is not None:
             can_delete = False
@@ -1012,11 +1264,53 @@ def organize_video(provider: BaseProvider, meta: Metadata, video_path,
                 log("提示：旧目录备份内容已变化或无法确认安全，已保留不删除：%s" % backup_dir)
                 backup_dir = None
 
+        # 9.5) 源目录自动清理：仅在本片完整整理成功并校验通过后执行；按关键词匹配源目录顶层
+        #      文件并移入程序回收站（data\auto_deleted，可恢复）；字幕/NFO/海报资源永不清理；
+        #      视频默认跳过，仅在 source_cleanup_include_videos 开启时参与匹配，且当前影片、
+        #      同名字幕与同批次其他待整理影片始终保护；清理失败只记日志，不影响已完成的整理。
+        cleaned_files: List[str] = []
+        if cleanup_enabled and cleanup_keywords:
+            try:
+                if video.parent.resolve() == out_root.resolve():
+                    log("源目录与整理输出目录相同，已跳过源目录自动清理")
+                else:
+                    excluded = [video, target_video] + list(sidecar_subtitles)
+                    excluded += [item for item in (protected_paths or ()) if item]
+                    candidates = source_cleanup.find_matching_files(
+                        video.parent, cleanup_keywords,
+                        exclude_paths=excluded,
+                        include_videos=cleanup_include_videos,
+                    )
+                    if candidates:
+                        video_candidates = [
+                            p for p in candidates if p.suffix.lower() in VIDEO_EXTS]
+                        log("发现源目录匹配清理关键词的文件 %d 个（将移至程序回收站）：%s" % (
+                            len(candidates), "、".join(p.name for p in candidates)))
+                        if video_candidates:
+                            log("其中视频文件 %d 个（当前影片与同批次待整理影片已保护）：%s" % (
+                                len(video_candidates),
+                                "、".join(p.name for p in video_candidates)))
+                        cleanup_result = source_cleanup.quarantine_files(candidates)
+                        cleaned_files = list(cleanup_result.get("moved") or [])
+                        if cleaned_files:
+                            log("已清理源目录匹配文件 %d 个（可在程序回收站恢复）：%s" % (
+                                len(cleaned_files), cleanup_result.get("destination") or ""))
+                        for src_path, err in cleanup_result.get("failed") or []:
+                            log("清理源目录文件失败（源文件保留）：%s：%s" % (
+                                Path(str(src_path)).name, err))
+            except Exception as exc:  # noqa: BLE001 - 清理失败不影响已成功的整理
+                log("源目录自动清理跳过（不影响已完成的整理）：%s" % exc)
+        elif cleanup_enabled and not cleanup_keywords:
+            log("源目录自动清理已开启但未填写关键词，已跳过")
+
         log("已整理到：%s" % target_dir)
         return OrganizeOutcome(
             ok=True, actor=actor, movie_title=movie_title,
             target_dir=target_dir, target_video=target_video,
-            written=[str(target_video)] + [str(target_dir / n) for n in required_assets],
+            written=[str(target_video)] + [str(target_dir / n) for n in required_assets]
+                    + [str(p) for p in moved_subtitles],
+            subtitles=[str(p) for p in moved_subtitles],
+            cleaned_files=cleaned_files,
             conflict_decision=conflict_decision,
         )
     finally:

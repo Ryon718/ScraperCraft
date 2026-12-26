@@ -81,7 +81,7 @@ class RenameCompatTests(unittest.TestCase):
     def test_app_identity(self):
         self.assertEqual(cv_config.APP_NAME, "ScraperCraft")
         self.assertEqual(cv_config.APP_DISPLAY_NAME, "刮削工坊")
-        self.assertEqual(cv_config.APP_VERSION, "1.0.0")
+        self.assertEqual(cv_config.APP_VERSION, "1.1.0")
         self.assertEqual(scrapercraft.APP_NAME, "ScraperCraft")
         self.assertEqual(scrapercraft.APP_DISPLAY_NAME, "刮削工坊")
 

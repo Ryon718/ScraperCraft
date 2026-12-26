@@ -659,10 +659,19 @@ class P0GlobalGuardTests(V06Base):
             ("images.py", "save_jpeg", "replace"),
             ("nfo.py", "write_nfo", "replace"),
             ("nfo.py", "update_nfo", "replace"),
+            ("nfo.py", "merge_probe_into_nfo", "replace"),
+            # 旧 NFO 标题番号批量修复：只改写 title/sorttitle 并原子替换 .nfo
+            ("nfo.py", "repair_legacy_nfo_titles", "replace"),
             ("operations.py", "_unlink_asset", "unlink"),
             ("operations.py", "discard_part", "unlink"),
             ("report.py", "export_failures_csv", "replace"),
             ("providers/loader.py", "import_plugin_file", "copy2"),
+            # 只读复制浏览器 Cookie 数据库副本到临时目录，不修改浏览器或媒体文件
+            ("browser_cookies.py", "_read_cookie_file", "copy2"),
+            # 仅清理模型下载失败时残留的 .part 临时文件，不触碰影片或媒体文件
+            ("translator.py", "download_model", "unlink"),
+            # 中文路径下 sentencepiece 打不开词表，只读复制一份到 ASCII 临时目录
+            ("translator.py", "_sp_model_path", "copy2"),
             ("organizer.py", "_fast_rename", "replace"),
             ("organizer.py", "_move_file", "replace"),
             ("organizer.py", "_move_file", "unlink"),
@@ -674,6 +683,12 @@ class P0GlobalGuardTests(V06Base):
             ("organizer.py", "restore_backup", "replace"),
             ("organizer.py", "organize_video", "move"),
             ("organizer.py", "organize_video", "rmtree"),
+            # 手工裁切区域持久化：仅原子替换 data/poster_crops.json，不触碰影片
+            ("poster_crops.py", "_save", "replace"),
+            # 手工裁切覆盖旧 poster.jpg 前先备份到 data/poster_backups，不触碰影片
+            ("gui.py", "_write_cropped_poster_to_library", "copy2"),
+            # 源目录关键词清理：仅在整理成功后把匹配杂项移入 data/auto_deleted 回收站（可恢复），跳过视频/字幕/NFO/海报
+            ("source_cleanup.py", "quarantine_files", "move"),
         }
         dangerous = {"unlink", "rmtree", "remove", "rename", "move", "copy", "copy2", "copytree"}
         root = BASE / "scrapercraft"

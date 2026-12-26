@@ -11,7 +11,7 @@ from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import List, Optional
 
-from . import pipeline
+from . import nfo_filters, pipeline
 from .cache import ResultCache, wrap_provider
 from .batch import (
     STATUS_CONFIRM,
@@ -204,8 +204,12 @@ def _scrape_one(provider: BaseProvider, item: SearchResult, directory: Path, arg
             overwrite = (mode == "overwrite")
     parsed = parse_episode(Path(video_path).stem) if video_path else None
     season, episode = parsed if parsed else (None, None)
+    lib = _cli_config(args).library
+    crop_poster_from_fanart = bool(lib.poster_crop_from_fanart)
     result = write_assets(provider, meta, directory, overwrite=overwrite,
-                          log=lambda m: print("  " + m), season=season, episode=episode)
+                          log=lambda m: print("  " + m), season=season, episode=episode,
+                          crop_poster_from_fanart=crop_poster_from_fanart,
+                          nfo_filter=nfo_filters.settings_from_library(lib))
     print("完成：%s（写入 %d，保留 %d，缺失 %d）" % (
         plan.base_name, len(result.written), len(result.skipped), len(result.missing)))
     return result
@@ -509,6 +513,8 @@ def cmd_organize(provider: BaseProvider, args) -> int:
             store, provider, videos, out, on_event=on_event,
             conflict_policy=conflict, actor_aliases=dict(cfg.actor_aliases),
             lock_nfo=bool(cfg.library.lock_nfo), skip_if_nfo=skip_if_nfo,
+            poster_watermark=cfg.library,
+            nfo_filter=nfo_filters.settings_from_library(cfg.library),
             journal=journal,
         )
         print("\n==== 整理结束 ====")
@@ -612,7 +618,8 @@ def cmd_organize_preview(provider: Any, args) -> int:
         return 1
     video_path = Path(args.folder) if getattr(args, "folder", "") else Path(keyword[:40] + ".mp4")
     plan = plan_organization(meta, video_path, args.out,
-                             cfg.actor_aliases, getattr(args, "conflict", "fail") or "fail")
+                             cfg.actor_aliases, getattr(args, "conflict", "fail") or "fail",
+                             nfo_filter=nfo_filters.settings_from_library(cfg.library))
     print("整理预览（只读，不创建/移动任何文件）：")
     print("  标题：%s" % (meta.title or meta.original_title or ""))
     print("  演员目录：%s" % plan.actor)

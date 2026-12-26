@@ -14,7 +14,15 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 from scrapercraft.config import AppConfig, ConfigProfiles  # noqa: E402
-from scrapercraft.taskstore import STATUS_SUCCESS, TaskStore  # noqa: E402
+from scrapercraft.taskstore import (  # noqa: E402
+    STATUS_CONFIRM,
+    STATUS_FAILED,
+    STATUS_PENDING,
+    STATUS_SKIPPED,
+    STATUS_SUCCESS,
+    STATUS_UNMATCHED,
+    TaskStore,
+)
 
 
 class ConfigProfilesTests(unittest.TestCase):
@@ -139,6 +147,62 @@ class ClearTaskListTests(unittest.TestCase):
                 self.assertTrue(video.is_file(), "清空任务列表不得删除媒体文件")
             finally:
                 store.close()
+
+
+class ClearFailureTasksTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="clear_failures_test_")
+        self.root = Path(self._tmp.name)
+        self.store = TaskStore(self.root / "tasks.db")
+
+    def tearDown(self):
+        try:
+            self.store.close()
+        finally:
+            self._tmp.cleanup()
+
+    def _add(self, name: str, status: str) -> int:
+        path = self.root / name
+        path.write_bytes(b"video")
+        tid = self.store.insert_task(str(path), str(self.root), 1, 1.0,
+                                     code="X1", query="X1", provider="fake")
+        self.store.update_task(tid, status=status)
+        return tid
+
+    def test_clear_failures_removes_only_failed_unmatched_confirm(self):
+        failed = self._add("failed.mp4", STATUS_FAILED)
+        unmatched = self._add("unmatched.mp4", STATUS_UNMATCHED)
+        confirm = self._add("confirm.mp4", STATUS_CONFIRM)
+        success = self._add("success.mp4", STATUS_SUCCESS)
+        skipped = self._add("skipped.mp4", STATUS_SKIPPED)
+        pending = self._add("pending.mp4", STATUS_PENDING)
+        self.assertEqual(sum(self.store.failure_counts().values()), 3)
+
+        removed = self.store.clear_failures()
+        self.assertEqual(removed, 3)
+        self.assertEqual(self.store.failure_tasks(), [])
+        self.assertEqual(self.store.failure_counts(), {})
+        for tid in (failed, unmatched, confirm):
+            self.assertIsNone(self.store.get(tid), "失败类任务记录应被清除")
+        for tid in (success, skipped, pending):
+            self.assertIsNotNone(self.store.get(tid), "成功/跳过/待处理任务不得被清除")
+        self.assertEqual(self.store.stats()["total"], 3)
+        self.assertTrue((self.root / "failed.mp4").is_file(), "清除失败任务不得删除媒体文件")
+
+    def test_clear_failures_by_ids_only_removes_selected_failure_rows(self):
+        failed = self._add("failed.mp4", STATUS_FAILED)
+        unmatched = self._add("unmatched.mp4", STATUS_UNMATCHED)
+        confirm = self._add("confirm.mp4", STATUS_CONFIRM)
+        success = self._add("success.mp4", STATUS_SUCCESS)
+
+        removed = self.store.clear_failures(task_ids=[failed, success, "bad-id"])
+        self.assertEqual(removed, 1, "传入 id 时只删除处于失败状态的选中任务")
+        self.assertIsNone(self.store.get(failed))
+        self.assertIsNotNone(self.store.get(unmatched))
+        self.assertIsNotNone(self.store.get(confirm))
+        self.assertIsNotNone(self.store.get(success), "成功任务即使 id 在列表也不得删除")
+        self.assertEqual(self.store.clear_failures(task_ids=[]), 0)
+        self.assertEqual(self.store.clear_failures(task_ids=[success]), 0)
 
 
 if __name__ == "__main__":

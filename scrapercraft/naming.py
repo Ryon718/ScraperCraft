@@ -7,6 +7,8 @@ import re
 import unicodedata
 from typing import Optional, Tuple
 
+from .video_attributes import strip_attribute_markers
+
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _ZERO_WIDTH = re.compile(r'[\u200b-\u200f\u202a-\u202e\ufeff]')
 _RESERVED = (
@@ -102,6 +104,47 @@ def guess_year(text: str) -> str:
     return years[-1] if years else ""
 
 
+def canonical_number(value: str) -> str:
+    """番号比较用规范化：大写、抽取标准番号、数字段去前导零。
+
+    仅用于跨源比较/去重（例如 BHG-59 与 BHG-059 视为同一番号），不用于展示。
+    """
+    raw = unicodedata.normalize("NFKC", str(value or "")).strip().upper()
+    if not raw:
+        return ""
+    code = extract_code(raw) or raw
+    code = re.sub(r"\s+", "", str(code).upper())
+    parts = re.findall(r"[A-Z]+|\d+|[^A-Z0-9]+", code)
+    out = []
+    for part in parts:
+        out.append(str(int(part)) if part.isdigit() else part)
+    return "".join(out)
+
+
+def strip_number_prefix(title: str, number: str = "") -> str:
+    """剥离标题开头明确可识别的番号前缀（用于匹配键与 NFO 标题展示）。
+
+    只有标题以该番号开头、后接空白或常见分隔符时才剥离，避免误伤普通标题；
+    兼容前导零差异（番号 BHG-59 也能剥离标题前缀 BHG-059）；
+    剥离后为空则保留原标题。
+    """
+    text = str(title or "").strip()
+    code = str(number or "").strip()
+    if not text or not code:
+        return text
+    match = re.match(r"^%s(?=$|[\s\-_·:：/|（(\[【])" % re.escape(code), text, re.IGNORECASE)
+    if not match:
+        # 兼容前导零等写法差异：提取标题开头的番号形态后按 canonical 比较
+        generic = re.match(
+            r"^([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*)(?=$|[\s\-_·:：/|（(\[【])", text)
+        if generic and canonical_number(generic.group(1)) == canonical_number(code):
+            match = generic
+    if not match:
+        return text
+    rest = text[match.end():].lstrip(" -_·:：/|")
+    return rest.strip() or text
+
+
 def parse_episode(name: str) -> Optional[Tuple[int, int]]:
     """解析季/集编号，返回 (season, episode) 或 None。"""
     s = unicodedata.normalize("NFKC", name or "")
@@ -123,7 +166,9 @@ def derive_query(stem: str) -> Tuple[str, str, str]:
     返回 (query, code, guessed_year)。
     query 已去掉括号标签、分辨率/编码/字幕等发布标记、集数标记、番号及年份。
     """
-    raw = unicodedata.normalize("NFKC", str(stem or "")).strip()
+    # 新增功能：先剔除破解 / 中文字幕附加标记（-UC / -restored / -C / -中字 等），
+    # 保证番号与关键词不被附加标记污染；extract_code 的原有识别规则保持不变。
+    raw = strip_attribute_markers(unicodedata.normalize("NFKC", str(stem or ""))).strip()
     code = extract_code(raw)
     year = guess_year(raw)
 
@@ -181,4 +226,8 @@ def derive_query(stem: str) -> Tuple[str, str, str]:
     if not s:
         s = re.sub(r"[._]+", " ", raw).strip()
         s = re.sub(r"\s+", " ", s)
-    return s[:80].strip(), code, year
+    if len(s) > 80:
+        s = s[:80]
+        if " " in s:
+            s = s.rsplit(" ", 1)[0]
+    return s.strip(), code, year

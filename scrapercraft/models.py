@@ -81,6 +81,21 @@ class Metadata:
     series: str = ""                                        # 系列
     external_ids: List[Dict[str, str]] = field(default_factory=list)  # [{"provider","id","url"}]
     image_meta: Dict[str, Any] = field(default_factory=dict)  # 候选图片尺寸/来源等扩展信息
+    # 本地翻译 API：中文译文独立保存，原始 title / original_title / plot 永不被译文覆盖。
+    # title_original 复用 original_title（回退 title），overview_original 复用 plot，见下方属性。
+    title_cn: str = ""
+    overview_cn: str = ""
+    actor_protect_terms: List[str] = field(default_factory=list)  # 演员原始名 + 同组别名保护词
+
+    @property
+    def title_original(self) -> str:
+        """原始标题（复用现有 original_title 字段，缺失时回退 title）。"""
+        return (self.original_title or self.title or "").strip()
+
+    @property
+    def overview_original(self) -> str:
+        """原始简介（复用现有 plot 字段；API 翻译不覆盖 plot）。"""
+        return self.plot or ""
 
     def display_title(self) -> str:
         return (self.title or self.original_title or "未命名").strip()

@@ -23,6 +23,28 @@ def register_media_file(store: Any, work_id: str, path: Any, task_id: Optional[i
     return _register_media_file(store, work_id, str(path), task_id, **kwargs)
 
 
+def _find_nfo_near_video(video_path: Any) -> Optional[Path]:
+    """定位影片旁已写好的 NFO：优先同目录 movie.nfo，其次同名 .nfo。"""
+    video = Path(video_path)
+    candidates = (video.parent / "movie.nfo", video.with_suffix(".nfo"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def backfill_tech_info(video_path: Any, result: Any) -> Dict[str, Any]:
+    """把 ffprobe 结果回填到影片旁 NFO（方案 B 核心，失败不影响主流程）。"""
+    nfo = _find_nfo_near_video(video_path)
+    if nfo is None:
+        return {"updated": False, "reason": "nfo_not_found"}
+    try:
+        from .nfo import merge_probe_into_nfo
+        return merge_probe_into_nfo(nfo, result)
+    except Exception as exc:  # noqa: BLE001
+        return {"updated": False, "reason": str(exc) or exc.__class__.__name__}
+
+
 def after_scrape_success(store: Any, task_id: int, target_video: Any,
                          work_id: Optional[str] = None,
                          probe: bool = True, meta: Any = None) -> Dict[str, Any]:
@@ -71,6 +93,9 @@ def after_scrape_success(store: Any, task_id: int, target_video: Any,
             result: ProbeResult = probe_video(path)
             if result.ok:
                 update_media_probe(store, file_id, result)
+                # 方案 B：探测成功后把技术信息增量回填到影片旁 NFO（失败不影响整理）
+                filled = backfill_tech_info(path, result)
+                out["nfo_tech"] = filled
             out["probe_ok"] = bool(result.ok)
             out["probe_reason"] = result.reason
         out["subtitles"] = subtitle_utils.sync_subtitles(store, file_id, video_path=path)

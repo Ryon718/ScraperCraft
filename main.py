@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ScraperCraft（刮削工坊）v1.0.0 - 私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）入口。
+"""ScraperCraft（刮削工坊）v1.1.0 - 私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）入口。
 
 用法：
     双击 / python main.py                     启动图形界面（工作台/批量刮削/演员管理/失败任务/数据源管理/设置）
@@ -36,7 +36,7 @@ from scrapercraft.bootstrap import ensure_dependencies  # noqa: E402  (仅依赖
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ScraperCraft",
-        description="ScraperCraft（刮削工坊）v1.0.0：私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）——多数据源并行搜索/字段级合并/可解释匹配评分（豆瓣+麻豆趣+TMDB+Bangumi+外置插件）；自动扫描、NFO/封面生成、第一主演整理移动；单实例锁、NFO 防覆盖锁定、结果缓存、批量暂停、失败中心筛选/导出。",
+        description="ScraperCraft（刮削工坊）v1.1.0：私人影视收藏的元数据刮削与整理工具（多源插件化 Provider，兼容 Emby / Kodi NFO 约定）——多数据源并行搜索/字段级合并/可解释匹配评分（豆瓣+麻豆趣+TMDB+Bangumi+外置插件）；自动扫描、NFO/封面生成、第一主演整理移动；单实例锁、NFO 防覆盖锁定、结果缓存、批量暂停、失败中心筛选/导出。",
     )
     parser.add_argument("--cli", choices=["search", "scrape", "batch", "organize", "probe", "provider-test", "organize-preview"],
                         help="命令行模式：search / scrape / batch / organize / organize-preview（只读预览）/ probe / provider-test；不带此参数则启动图形界面")
@@ -101,11 +101,30 @@ def run_self_check() -> int:
                 missing.append(name)
             else:
                 print("%-16s OK" % name)
+    for name in ("ctranslate2", "sentencepiece"):
+        try:
+            mod = __import__(name)
+            print("%-16s OK %s" % (name, getattr(mod, "__version__", "")))
+        except Exception as exc:  # noqa: BLE001
+            print("%-16s ERROR %r" % (name, exc))
+            missing.append(name)
+    # 翻译服务模块（离线小模型 / LLM / 本地翻译 API）与标题编号前缀必须随 EXE 打包
+    for name in ("scrapercraft.translator", "scrapercraft.local_translator_api",
+                 "scrapercraft.title_prefix", "scrapercraft.poster_crops",
+                 "scrapercraft.poster_crop_dialog", "scrapercraft.poster_watermarks",
+                 "scrapercraft.poster_sources", "scrapercraft.nfo_filters",
+                 "scrapercraft.source_cleanup"):
+        try:
+            __import__(name)
+            print("%-16s OK" % name.rsplit(".", 1)[-1])
+        except Exception as exc:  # noqa: BLE001
+            print("%-16s ERROR %r" % (name.rsplit(".", 1)[-1], exc))
+            missing.append(name)
     print("frozen=%s" % bool(getattr(sys, "frozen", False)))
     if missing:
         print("自检失败：缺少模块 %s" % ", ".join(missing))
         return 1
-    print("自检通过：标准库模块完整")
+    print("自检通过：标准库与离线翻译依赖完整")
     return 0
 
 

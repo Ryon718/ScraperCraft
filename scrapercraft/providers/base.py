@@ -68,6 +68,9 @@ class BaseProvider(ABC):
     # 可选：图片角色复用策略（例如 {"fanart": "poster", "thumb": "poster"}）：
     # 目标角色直接字节级复制来源角色的已保存文件，不重新编码、不缩放。
     image_role_aliases: Dict[str, str] = {}
+    # 可选：从横版 Fanart 裁切 Poster 时的水平锚点（center / left / right）。
+    # 默认居中；整张 DVD 封面（封底+书脊+正面）类图可声明 right，取右侧正面封面。
+    poster_crop_anchor: str = "center"
 
     # 可选：声明数据源参数（界面“数据源管理”页据此自动生成表单，保存到 config.json 的
     # provider_options[key]，并通过 self.options 传给 Provider 实例）。
@@ -280,6 +283,15 @@ def provider_optional_image_roles(provider: Any, meta: Any = None,
         return tuple(str(role).strip().lower() for role in (raw or ()) if str(role).strip())
     except TypeError:
         return ()
+
+
+def provider_poster_crop_anchor(provider: Any, meta: Any = None,
+                                provider_key: str = "") -> str:
+    """读取 Provider 声明的 Fanart->Poster 裁切锚点（center/left/right，默认 center）。"""
+    target = _policy_target_provider(provider, meta, provider_key)
+    raw = getattr(target, "poster_crop_anchor", "center") if target is not None else "center"
+    anchor = str(raw or "center").strip().lower()
+    return anchor if anchor in ("center", "left", "right") else "center"
 
 
 def provider_image_role_aliases(provider: Any, meta: Any = None,

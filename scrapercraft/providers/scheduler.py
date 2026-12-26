@@ -456,13 +456,72 @@ class ProviderPool:
                 raise ProviderError("抓取详情失败：%s" % redact_secrets(str(first)))
             raise ProviderError("没有可用的数据源抓取详情")
 
+        # 成员级身份校验：查询有番号时，每个 ref 必须用「自身」番号比对，
+        # 不得靠同组其它成员的番号蒙混进入合并（Q8）。
+        validation: Dict[str, Any] = {"query_code": "", "accepted": [], "dropped": []}
+        query_code = str((query or {}).get("code") or "").strip() if isinstance(query, dict) else ""
+        if query_code and len(entries) > 1:
+            from ..naming import canonical_number, extract_code
+
+            def _forms(value: Any) -> set:
+                text = str(value or "").strip().upper()
+                if not text:
+                    return set()
+                out = {text}
+                code = extract_code(text)
+                if code:
+                    out.add(str(code).strip().upper())
+                # 兼容前导零等写法差异：BHG-059 与 BHG-59 视为同一番号
+                for item in list(out):
+                    canon = canonical_number(item)
+                    if canon:
+                        out.add(canon)
+                return out
+
+            wanted = _forms(query_code)
+            accepted: List[Tuple[int, str, Metadata]] = []
+            dropped: List[Dict[str, str]] = []
+            for prio, key, meta in entries:
+                own = _forms(getattr(meta, "number", ""))
+                if own & wanted:
+                    accepted.append((prio, key, meta))
+                else:
+                    dropped.append({"provider": key, "number": str(getattr(meta, "number", "") or "")})
+            if accepted:
+                entries = accepted
+            validation = {
+                "query_code": query_code,
+                "accepted": [{"provider": k, "number": str(getattr(m, "number", "") or "")}
+                             for _p, k, m in entries],
+                "dropped": dropped,
+            }
+
         from .merger import MergedEntry, merge_metadata
         merged_entries = [MergedEntry(provider=key, metadata=meta, priority=prio)
                           for prio, key, meta in sorted(entries, key=lambda x: x[0])]
-        merged = merge_metadata(merged_entries, overrides=overrides)
+        merged = merge_metadata(
+            merged_entries, overrides=overrides,
+            priorities=list(self.settings.providers or []),
+            field_priorities=getattr(self.settings, "field_priorities", None),
+        )
         merged.attempts = attempts
+        merged.member_validation = validation
         if query:
             merged.query = dict(query)
+        # 番号写法统一：若查询番号与合并结果等价（仅前导零等写法差异），
+        # 采用查询/文件名里的原始写法（如 BHG-059），避免 NFO 番号与文件名不一致。
+        raw_query_code = ""
+        if isinstance(query, dict):
+            raw_query_code = str(query.get("raw_code") or query_code or "").strip()
+        if raw_query_code and getattr(merged, "metadata", None) is not None:
+            try:
+                from ..naming import canonical_number
+
+                selected = str(merged.metadata.number or "").strip()
+                if selected and canonical_number(selected) == canonical_number(raw_query_code):
+                    merged.metadata.number = raw_query_code
+            except Exception:  # noqa: BLE001
+                pass
         return merged
 
     # ------------------------------------------------------------------ URL 路由

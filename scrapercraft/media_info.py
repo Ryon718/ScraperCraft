@@ -26,11 +26,55 @@ class ProbeResult:
 
 
 def find_ffprobe() -> Optional[str]:
-    """查找 ffprobe（PATH 或环境变量 FFPROBE_PATH）。未安装返回 None。"""
-    configured = str(os.environ.get("FFPROBE_PATH") or "").strip()
-    if configured and os.path.isfile(configured):
-        return configured
+    """查找 ffprobe（零体积：不随 EXE 分发，自动探测常见位置）。
+
+    优先级：环境变量 FFPROBE_PATH（可为可执行文件本身或其所在目录）
+    → 应用目录（源码根 / EXE 同目录）下的 ffprobe.exe
+    → 常见安装目录 → PATH。找不到返回 None。
+    """
+    configured = str(os.environ.get("FFPROBE_PATH") or "").strip().strip('"')
+    if configured:
+        for candidate in (configured,
+                          os.path.join(configured, "ffprobe.exe"),
+                          os.path.join(configured, "ffprobe")):
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    app_candidates = []
+    try:
+        from .paths import app_dir
+        app = app_dir()
+        app_candidates = [
+            str(app / "ffprobe.exe"),
+            str(app / "tools" / "ffprobe.exe"),
+            str(app / "bin" / "ffprobe.exe"),
+        ]
+    except Exception:  # noqa: BLE001
+        pass
+    common = [
+        os.path.join(os.environ.get("ProgramFiles", ""), "ffmpeg", "bin", "ffprobe.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", ""), "ffmpeg", "bin", "ffprobe.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "ffmpeg", "bin", "ffprobe.exe"),
+        r"C:\ffmpeg\bin\ffprobe.exe",
+    ]
+    for candidate in app_candidates + common:
+        if candidate and os.path.isfile(candidate):
+            return candidate
     return shutil.which("ffprobe")
+
+
+def hidden_process_kwargs() -> Dict[str, Any]:
+    """Windows 下隐藏子进程控制台窗口的 subprocess 参数。
+
+    PyInstaller windowed（console=False）程序中直接启动 ffprobe 等控制台程序会闪现黑色 CMD 窗口；
+    传入 CREATE_NO_WINDOW 后子进程照常运行、输出照常捕获，但不再创建控制台窗口。
+    非 Windows 平台返回空字典，不影响其他系统行为。
+    """
+    if os.name != "nt":
+        return {}
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
+    if not flags:
+        return {}
+    return {"creationflags": flags}
 
 
 def probe_video(path: Any, timeout: float = 15.0,
@@ -46,9 +90,13 @@ def probe_video(path: Any, timeout: float = 15.0,
     cmd = [str(exe), "-v", "error", "-print_format", "json",
            "-show_format", "-show_streams", target]
     run = runner or subprocess.run
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+        "timeout": float(timeout or 15.0),
+    }
+    run_kwargs.update(hidden_process_kwargs())
     try:
-        proc = run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=float(timeout or 15.0))
+        proc = run(cmd, **run_kwargs)
     except subprocess.TimeoutExpired:
         return ProbeResult(ok=False, reason="ffprobe 超时（%.1fs）" % float(timeout or 15.0))
     except Exception as exc:  # noqa: BLE001

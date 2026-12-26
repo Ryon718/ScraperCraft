@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ScraperCraft（刮削工坊）核心包（v1.0.0）。"""
+"""ScraperCraft（刮削工坊）核心包（v1.1.0）。"""
 
 from .config import APP_DISPLAY_NAME, APP_NAME, APP_VERSION
 from ._compat import install_legacy_alias

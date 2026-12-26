@@ -8,6 +8,7 @@ GUI、CLI、测试使用同一套函数，保证行为一致。
 from __future__ import annotations
 
 import contextvars
+import copy
 import os
 import time
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from .errors import (
     ProviderError,
     UnsupportedUrlError,
 )
-from . import workstore
+from . import nfo_filters, taxonomy, workstore
 from .matching import (
     auto_pick,
     make_file_key,
@@ -36,6 +37,7 @@ from .models import Metadata, SearchResult
 from .naming import derive_query, extract_code, guess_year
 from .organizer import actor_folder_name, movie_folder_name, organize_video
 from .providers.base import BaseProvider
+from .video_attributes import attributes_for_video, persist_attributes
 from .taskstore import (
     FAIL_AMBIGUOUS,
     FAIL_MOVE,
@@ -94,6 +96,16 @@ def _op_context():
     if isinstance(ctx, tuple) and len(ctx) == 2:
         return ctx[0], str(ctx[1] or "")
     return None, ""
+
+
+# 源目录清理保护上下文：同批次待整理源视频路径，开启“同时清理视频文件”时也不得误移同批其他影片。
+_PROTECTED_SOURCE_VIDEOS: "contextvars.ContextVar[Any]" = contextvars.ContextVar(
+    "mdc_cleanup_protected_videos", default=None)
+
+
+def _protected_source_videos() -> tuple:
+    ctx = _PROTECTED_SOURCE_VIDEOS.get()
+    return tuple(ctx) if ctx else ()
 
 
 def _notify_emby(on_event: EventHandler = None) -> None:
@@ -176,6 +188,46 @@ def _group_refs(batch, top_candidate) -> List[Any]:
         refs.append(ProviderRef(str(cand.provider), str(cand.id), priority=idx,
                                 title=str(cand.title or ""), url=str(cand.url or "")))
     return refs
+
+
+def _code_variants(value: Any) -> set:
+    """番号比较用的规范化变体（原值大写 + extract_code 结果 + 前导零规范化）。"""
+    text = str(value or "").strip().upper()
+    if not text:
+        return set()
+    from .naming import canonical_number, extract_code
+    forms = {text}
+    code = extract_code(text)
+    if code:
+        forms.add(str(code).strip().upper())
+    for item in list(forms):
+        canon = canonical_number(item)
+        if canon:
+            forms.add(canon)
+    return forms
+
+
+def _candidate_number(candidate: Any) -> str:
+    """从候选（SearchResult）提取规范化番号：extra.number/code 优先，其次标题。"""
+    from .providers.merger import normalize_candidate
+    try:
+        return str(normalize_candidate(candidate).get("number") or "").strip().upper()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _strong_identity_match(qinfo: Dict[str, Any], meta: Any, candidate: Any) -> bool:
+    """番号完全一致视为强身份匹配。
+
+    例如文件名只有番号时，查询侧只有 number 可评分（证据权重 55 < 70），
+    但番号完全一致已足以锁定作品：允许自动采用并继续做多源字段互补。
+    """
+    q_forms = _code_variants((qinfo or {}).get("code"))
+    if not q_forms:
+        return False
+    # 只认候选自身的番号；合并后的 meta.number 不再单独充当强身份证据（Q8）
+    c_forms = _code_variants(_candidate_number(candidate))
+    return bool(q_forms & c_forms)
 
 
 # ------------------------------------------------------------------ 扫描
@@ -369,8 +421,12 @@ def prepare_task(store: TaskStore, video_path, provider_key: str,
             out = existing.get("output_path") or ""
             if out and Path(out).exists():
                 return PreparedTask(task=existing, action="skip_done")
-        elif status in (STATUS_CONFIRM, STATUS_FAILED, STATUS_UNMATCHED, STATUS_SKIPPED):
-            # 失败 / 待确认 / 已跳过的任务保留给人工处理（失败任务中心），自动扫描不覆盖；
+        elif status in (STATUS_FAILED, STATUS_UNMATCHED):
+            # 失败 / 未匹配的任务在再次扫描时自动重试（重新搜索并处理），
+            # 不再被当作人工任务跳过；这样重开数据源、修好网络或换源后重新扫描即可恢复。
+            pass
+        elif status in (STATUS_CONFIRM, STATUS_SKIPPED):
+            # 待确认 / 已跳过的任务保留给人工处理（失败任务中心），自动扫描不覆盖；
             # 例外：关闭“源目录已有 NFO 跳过”后，上次因源目录 NFO 被自动跳过的任务重新处理。
             auto_nfo_skip = (
                 status == STATUS_SKIPPED
@@ -400,7 +456,9 @@ def _process_multi_search(store: TaskStore, pool, task_id: int, task: Dict[str, 
                           output_dir, on_event: EventHandler = None,
                           conflict_policy: str = "fail", conflict_resolver=None,
                           actor_aliases: Optional[Dict[str, str]] = None, cancel=None,
-                          lock_nfo: bool = True, pause=None) -> Dict[str, Any]:
+                          lock_nfo: bool = True, pause=None,
+                          crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+                          translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """多源搜索后的评分 / 详情核验 / 人工确认分流（v0.8.0 U7）。"""
     from .providers.scheduler import ProviderRef
 
@@ -474,11 +532,36 @@ def _process_multi_search(store: TaskStore, pool, task_id: int, task: Dict[str, 
             return {"ok": False, "task": task_now, "error": task_now["error_detail"]}
         meta = merged.metadata
         final = verify_metadata_match(qinfo, meta, weights=weights, thresholds=thresholds)
+        validation = getattr(merged, "member_validation", None) or {}
+        dropped_members = list(validation.get("dropped") or [])
+        if dropped_members:
+            note = "成员番号冲突校验：剔除不同番号来源 %s" % "、".join(
+                "%s(%s)" % (d.get("provider") or "?", d.get("number") or "无番号")
+                for d in dropped_members)
+            identity_values = ["查询 %s" % (validation.get("query_code") or "")]
+            identity_values.extend(
+                "%s:%s" % (d.get("provider") or "?", d.get("number") or "")
+                for d in dropped_members)
+            final.conflicts["member_identity"] = identity_values
+            final.conflicts["number"] = identity_values
+            merged.conflicts["member_identity"] = list(identity_values)
+            merged.conflicts["number"] = list(identity_values)
+            if final.decision == "auto":
+                final.decision = "confirm"
+            final.summary = (final.summary + "；" + note) if final.summary else note
+            _log(on_event, note)
         if merged.requires_manual:
             final.conflicts.update(merged.conflicts)
             if final.decision == "auto":
                 final.decision = "confirm"
             final.summary = "；".join(final.explain_lines())
+        # 番号完全一致（且无冲突 / 无需人工裁决）时视为强身份匹配：
+        # 仅番号的查询也能自动采用，并继续用各源详情做字段级互补合并。
+        if (final.decision != "auto" and not final.veto and not merged.requires_manual
+                and not dropped_members and _strong_identity_match(qinfo, meta, top_cand)):
+            final.decision = "auto"
+            note = "番号完全一致（强身份匹配），自动采用并跨源互补合并"
+            final.summary = (final.summary + "；" + note) if final.summary else note
         _save(final, meta.provider or cand_provider, str(meta.id or top_cand.id), "auto")
         if final.veto or merged.requires_manual or final.decision != "auto":
             reason_text = final.veto_reason or merged.conflict_summary() or (
@@ -500,6 +583,9 @@ def _process_multi_search(store: TaskStore, pool, task_id: int, task: Dict[str, 
             on_event=on_event, meta=meta, merged=merged,
             conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
             actor_aliases=actor_aliases, cancel=cancel, lock_nfo=lock_nfo, pause=pause,
+            crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+            translation=translation,
+            nfo_filter=nfo_filter,
         )
 
     # 命中人工确认记忆：跳过阈值，直接采用该候选（仍抓详情并合并）
@@ -522,7 +608,62 @@ def _process_multi_search(store: TaskStore, pool, task_id: int, task: Dict[str, 
         on_event=on_event, meta=meta, merged=merged,
         conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
         actor_aliases=actor_aliases, cancel=cancel, lock_nfo=lock_nfo, pause=pause,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        translation=translation,
+        nfo_filter=nfo_filter,
     )
+
+
+def _search_terms(query: str, code: str) -> List[str]:
+    """搜索词顺序：文件名识别出番号时先用番号（最可靠），再回退到标题关键词。"""
+    q = str(query or "").strip()
+    c = str(code or "").strip()
+    terms: List[str] = []
+    if c and c != q:
+        terms.append(c)
+    if q:
+        terms.append(q)
+    if not terms and c:
+        terms.append(c)
+    return terms
+
+
+def _search_pool_with_code_fallback(pool: Any, query: str, code: str,
+                                    limit: int = 20):
+    """多源搜索：番号优先，空结果时回退标题关键词；返回 (results, batch, term, terms)。"""
+    terms = _search_terms(query, code)
+    if not terms:
+        return [], None, "", []
+    batch = None
+    used = terms[-1]
+    for term in terms:
+        batch = pool.search_all(term, limit=limit)
+        used = term
+        results = list(getattr(batch, "candidates", None) or [])
+        if results:
+            return results, batch, term, terms
+    return [], batch, used, terms
+
+
+def _search_single_with_code_fallback(provider: Any, query: str, code: str):
+    """单源搜索：番号优先，空结果/异常时回退标题关键词；返回 (results, term, terms)。"""
+    terms = _search_terms(query, code)
+    if not terms:
+        return [], "", []
+    last_error: Optional[BaseException] = None
+    succeeded = False
+    for term in terms:
+        try:
+            results = list(provider.search(term) or [])
+            succeeded = True
+        except Exception as exc:  # noqa: BLE001 - 该词失败时尝试下一个词
+            last_error = exc
+            continue
+        if results:
+            return results, term, terms
+    if not succeeded and last_error is not None:
+        raise last_error
+    return [], terms[-1], terms
 
 
 def process_video(store: TaskStore, provider: Any, video_path,
@@ -535,7 +676,9 @@ def process_video(store: TaskStore, provider: Any, video_path,
                   cancel=None,
                   lock_nfo: bool = True,
                   skip_if_nfo: bool = True,
-                  pause=None) -> Dict[str, Any]:
+                  pause=None,
+                  crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+                  translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """处理单个视频（可指定已有 task_id 强制重试）。单个任务异常不会抛出。
 
     provider 可以是单个 BaseProvider（旧行为不变）或 ProviderPool（多源模式）。
@@ -605,16 +748,18 @@ def process_video(store: TaskStore, provider: Any, video_path,
 
     if multi:
         try:
-            batch = pool.search_all(query, limit=20)
+            results, batch, used_query, search_terms = _search_pool_with_code_fallback(
+                pool, query, code, limit=20)
         except Exception as exc:  # noqa: BLE001
             reason, detail = classify_error(exc)
             task = _update(store, task_id, on_event, status=STATUS_FAILED, stage="失败",
                            failure_reason=reason, error_detail=detail)
             return {"ok": False, "task": task, "error": detail}
-        results = list(batch.candidates)
         if not results:
-            fails = [a for a in batch.attempts if not a.ok]
-            detail = "数据源未搜索到“%s”的结果" % query
+            fails = [a for a in (getattr(batch, "attempts", None) or []) if not a.ok]
+            detail = "数据源未搜索到“%s”的结果" % used_query
+            if len(search_terms) > 1:
+                detail += "（已尝试：%s）" % "、".join(search_terms)
             if fails:
                 detail += "（失败来源：%s）" % "；".join(
                     "%s:%s" % (a.provider, a.error_type) for a in fails)
@@ -627,10 +772,13 @@ def process_video(store: TaskStore, provider: Any, video_path,
             on_event=on_event, conflict_policy=conflict_policy,
             conflict_resolver=conflict_resolver, actor_aliases=actor_aliases,
             cancel=cancel, lock_nfo=lock_nfo, pause=pause,
+            crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+            translation=translation,
+            nfo_filter=nfo_filter,
         )
 
     try:
-        results = list(single.search(query) or [])
+        results, used_query, search_terms = _search_single_with_code_fallback(single, query, code)
     except Exception as exc:  # noqa: BLE001
         reason, detail = classify_error(exc)
         task = _update(store, task_id, on_event, status=STATUS_FAILED, stage="失败",
@@ -638,7 +786,9 @@ def process_video(store: TaskStore, provider: Any, video_path,
         return {"ok": False, "task": task, "error": detail}
 
     if not results:
-        detail = "数据源未搜索到“%s”的结果" % query
+        detail = "数据源未搜索到“%s”的结果" % used_query
+        if len(search_terms) > 1:
+            detail += "（已尝试：%s）" % "、".join(search_terms)
         task = _update(store, task_id, on_event, status=STATUS_UNMATCHED, stage="未匹配",
                        failure_reason=FAIL_NO_RESULT, error_detail=detail,
                        matched_id="", matched_url="", matched_title="")
@@ -661,6 +811,9 @@ def process_video(store: TaskStore, provider: Any, video_path,
         conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
         actor_aliases=actor_aliases, cancel=cancel,
         lock_nfo=lock_nfo, pause=pause,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        translation=translation,
+        nfo_filter=nfo_filter,
     )
 
 
@@ -668,6 +821,47 @@ def _obj_field(obj: Any, name: str, default: Any = "") -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
     return getattr(obj, name, default)
+
+
+def _candidate_refs(pool: Any, candidate: Any) -> List[Any]:
+    """人工确认候选后，把同一作品在其他已选数据源的详情也拉进来做字段互补。
+
+    以所选候选来源为最高优先级，再按多源顺序用番号在其他源检索同一作品；
+    其他源搜索失败或没有同番号结果时忽略，不影响已选候选本身。
+    """
+    from .providers.scheduler import ProviderRef
+    from .providers.merger import normalize_candidate
+
+    cand_provider = str(_obj_field(candidate, "provider") or pool.key)
+    subject_id = str(_obj_field(candidate, "id"))
+    title = str(_obj_field(candidate, "title") or "")
+    url = str(_obj_field(candidate, "url") or "")
+    refs: List[Any] = [ProviderRef(cand_provider, subject_id, 0, title, url)]
+    number = _candidate_number(candidate)
+    providers = list(getattr(pool, "providers", None) or [])
+    if not number or len(providers) <= 1:
+        return refs
+    for provider in providers:
+        key = str(getattr(provider, "key", "") or getattr(provider, "provider", "") or "")
+        if not key or key == cand_provider:
+            continue
+        try:
+            results = list(provider.search(number, limit=10) or [])
+        except Exception:  # noqa: BLE001 - 其他源失败不影响人工确认
+            continue
+        for item in results:
+            try:
+                item_number = str(normalize_candidate(item).get("number") or "").strip().upper()
+            except Exception:  # noqa: BLE001
+                item_number = ""
+            if item_number and item_number == number:
+                refs.append(ProviderRef(
+                    key, str(getattr(item, "id", "") or ""), len(refs),
+                    str(getattr(item, "title", "") or ""),
+                    str(getattr(item, "url", "") or ""),
+                ))
+                break
+    return refs
 
 
 def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: str,
@@ -679,7 +873,9 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
                    cancel=None,
                    lock_nfo: bool = True,
                    pause=None,
-                   merged=None) -> Dict[str, Any]:
+                   merged=None,
+                   crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+                   translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """抓取详情并按第一主演整理移动（支持单 Provider 或 ProviderPool；带锁定覆盖与 Work 登记）。"""
     pool = _as_pool(provider, store=store, on_event=on_event)
     multi = _is_multi(pool)
@@ -709,6 +905,15 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
                        failure_reason=FAIL_PARSE, error_detail="数据源未返回元数据")
         return {"ok": False, "task": task, "error": task["error_detail"]}
 
+    # 单源路径同样走统一的标签清洗；清洗前快照保留为 field_sources 原始值。
+    raw_meta: Optional[Metadata] = None
+    if merged is None or not getattr(merged, "merge_report", None):
+        try:
+            raw_meta = copy.deepcopy(meta)
+            meta, _cleaned = taxonomy.normalize_metadata(meta)
+        except Exception:  # noqa: BLE001 - 清洗失败不改变原始元数据
+            raw_meta = None
+
     # 用户锁定字段：已有作品（按外部 ID 匹配）的锁定覆盖永远优先于本次抓取结果
     existing_work_id = None
     try:
@@ -716,9 +921,36 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
     except Exception:  # noqa: BLE001 - 读取覆盖失败不阻塞刮削
         existing_work_id = None
 
+    # NFO 内容过滤（可选）：不写入导演 / 男演员。此处统一过滤，使目录命名、NFO、作品库
+    # 与翻译保护词使用同一份干净元数据；未开启时行为与原版本完全一致。
+    try:
+        meta, filter_report = nfo_filters.apply_with_report(meta, nfo_filter)
+        for line in nfo_filters.report_lines(filter_report):
+            _log(on_event, line)
+    except Exception as exc:  # noqa: BLE001 - 过滤失败不阻塞刮削，保留原始元数据
+        _log(on_event, "NFO 内容过滤失败（保持原元数据）：%s" % exc)
+
+    # Poster 去水印：候选仅有 JAVDB 带站名水印的整张封面（或暂无海报）时，用同一番号
+    # 从已启用的 JavBus / FANZA 补充官方无水印竖版原图；失败只记日志，不影响刮削。
+    try:
+        from . import poster_sources
+        poster_sources.supplement_clean_poster(meta, pool, log=lambda msg: _log(on_event, msg))
+    except Exception as exc:  # noqa: BLE001
+        _log(on_event, "Poster 官方无水印来源补全跳过：%s" % exc)
+
     video_path = task["video_path"]
+    # 增量功能：在移动源文件之前识别影片属性（文件名标记 + 同名字幕），
+    # 用于最终 Poster 水印与 SQLite 结构化保存；识别失败时按普通影片处理。
+    try:
+        attributes = attributes_for_video(video_path)
+    except Exception:  # noqa: BLE001 - 属性识别绝不影响刮削主流程
+        attributes = None
+    if attributes is not None:
+        _log(on_event, "影片属性：%s；水印：%s" % (
+            attributes.subtitle_source if attributes.has_chinese_subtitle else "无字幕属性",
+            " + ".join(attributes.watermark_labels) if attributes.watermark_labels else "无"))
     actor = actor_folder_name(meta, actor_aliases)
-    movie_title = movie_folder_name(meta, video_path)
+    movie_title = movie_folder_name(meta, video_path, actor_aliases)
     task = _update(
         store, task_id, on_event, status=STATUS_MOVING, stage="下载图片 / 写入 NFO 并移动",
         matched_id=str(meta.id or subject_id),
@@ -742,9 +974,31 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
             "total": int(total), "percent": pct,
         })
 
+    # 翻译只作用于展示用副本：raw_meta / merged 与 workstore 仍保留原文快照
+    display_meta = meta
+    if translation is not None and getattr(translation, "enabled", False):
+        try:
+            from .translator import apply_translation
+
+            translation_aliases = actor_aliases
+            if str(getattr(translation, "engine", "") or "").strip().lower() == "api":
+                try:
+                    from .local_translator_api import actor_aliases_from_store
+
+                    translation_aliases = actor_aliases_from_store(store, actor_aliases)
+                except Exception:  # noqa: BLE001 - 演员资料库读取失败不影响翻译
+                    translation_aliases = actor_aliases
+            display_meta = apply_translation(
+                meta, translation, log=lambda msg: _log(on_event, msg),
+                actor_aliases=translation_aliases,
+            )
+        except Exception as exc:  # noqa: BLE001 - 翻译失败降级保留原文
+            _log(on_event, "翻译初始化失败，保留原文：%s" % exc)
+            display_meta = meta
+
     op_journal, op_batch = _op_context()
     outcome = organize_video(
-        single if single is not None else pool, meta, video_path, output_dir,
+        single if single is not None else pool, display_meta, video_path, output_dir,
         log=lambda msg: _log(on_event, msg),
         actor_aliases=actor_aliases,
         conflict_policy=conflict_policy,
@@ -757,17 +1011,34 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
         batch_id=op_batch,
         task_id=int(task_id),
         work_id=str(existing_work_id or ""),
+        attributes=attributes,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        nfo_filter=nfo_filter,
+        protected_paths=_protected_source_videos(),
     )
     if outcome.ok:
+        if attributes is not None:
+            try:
+                persist_attributes(store, attributes, task_id=task_id, video_path=video_path)
+            except Exception:  # noqa: BLE001 - 属性保存失败不影响整理成功
+                pass
         work_id = existing_work_id
         try:
             work_id = workstore.persist_success(
                 store, meta, task_id=task_id,
                 media_path=str(outcome.target_video or ""),
-                merged=merged, work_id=existing_work_id,
+                merged=merged, work_id=existing_work_id, raw_meta=raw_meta,
             )
         except Exception:  # noqa: BLE001 - 持久化失败不改变整理成功结果
             pass
+        if merged is not None and getattr(merged, "merge_report", None):
+            try:
+                from .providers.merger import format_merge_summary
+                summary = format_merge_summary(merged)
+                if summary:
+                    _log(on_event, "合并摘要：%s" % summary)
+            except Exception:  # noqa: BLE001 - 日志摘要不影响整理结果
+                pass
         try:
             from .media_library import after_scrape_success
             after_scrape_success(store, task_id, str(outcome.target_video or ""),
@@ -775,12 +1046,17 @@ def scrape_subject(store: TaskStore, provider: Any, task_id: int, subject_id: st
         except Exception:  # noqa: BLE001 - 探测/字幕关联失败不影响整理结果
             pass
         _notify_emby(on_event)
-        task = _update(
-            store, task_id, on_event, status=STATUS_SUCCESS, stage="完成",
+        success_fields = dict(
+            status=STATUS_SUCCESS, stage="完成",
             failure_reason="", error_detail="",
             output_path=str(outcome.target_video or outcome.target_dir),
             moved=1, actor=outcome.actor, movie_title=outcome.movie_title,
         )
+        # 文件名里识别不出番号时（如欧美场景），用数据源刮削出的番号回填任务，便于界面显示与检索
+        meta_number = str(meta.number or "").strip()
+        if meta_number and not str(task.get("code") or "").strip():
+            success_fields["code"] = meta_number
+        task = _update(store, task_id, on_event, **success_fields)
         if work_id:
             try:
                 task = store.get(task_id) or task
@@ -815,7 +1091,9 @@ def scrape_candidate(store: TaskStore, provider: Any, task_id: int, candidate,
                      actor_aliases: Optional[Dict[str, str]] = None,
                      cancel=None,
                      lock_nfo: bool = True,
-                     pause=None) -> Dict[str, Any]:
+                     pause=None,
+                     crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+                     translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """人工选择候选影片后执行刮削整理（记录人工确认；多源模式下合并该候选详情）。"""
     pool = _as_pool(provider, store=store, on_event=on_event)
     task = store.get(task_id)
@@ -827,9 +1105,9 @@ def scrape_candidate(store: TaskStore, provider: Any, task_id: int, candidate,
     cand_url = str(_obj_field(candidate, "url") or "")
 
     if _is_multi(pool):
-        from .providers.scheduler import ProviderRef
         try:
-            merged = pool.fetch_merged([ProviderRef(cand_provider, subject_id, 0)])
+            refs = _candidate_refs(pool, candidate)
+            merged = pool.fetch_merged(refs)
         except Exception as exc:  # noqa: BLE001
             reason, detail = classify_error(exc)
             task_now = _update(store, task_id, on_event, status=STATUS_FAILED, stage="失败",
@@ -862,6 +1140,9 @@ def scrape_candidate(store: TaskStore, provider: Any, task_id: int, candidate,
             on_event=on_event, meta=meta, merged=merged,
             conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
             actor_aliases=actor_aliases, cancel=cancel, lock_nfo=lock_nfo, pause=pause,
+            crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+            translation=translation,
+            nfo_filter=nfo_filter,
         )
 
     # 单源：保持旧行为，仅额外写入人工确认记录（decided_by=manual）
@@ -885,6 +1166,9 @@ def scrape_candidate(store: TaskStore, provider: Any, task_id: int, candidate,
         store, pool.providers[0], task_id, subject_id, output_dir, on_event=on_event,
         conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
         actor_aliases=actor_aliases, cancel=cancel, lock_nfo=lock_nfo, pause=pause,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        translation=translation,
+        nfo_filter=nfo_filter,
     )
 
 
@@ -895,7 +1179,9 @@ def retry_task(store: TaskStore, provider: BaseProvider, task_id: int, output_di
                actor_aliases: Optional[Dict[str, str]] = None,
                cancel=None,
                lock_nfo: bool = True,
-               pause=None) -> Dict[str, Any]:
+               pause=None,
+               crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+               translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """失败任务重新搜索并自动处理（可手动指定关键词/番号）。"""
     task = store.get(task_id)
     if task is None:
@@ -906,6 +1192,9 @@ def retry_task(store: TaskStore, provider: BaseProvider, task_id: int, output_di
         conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
         actor_aliases=actor_aliases, cancel=cancel,
         lock_nfo=lock_nfo, pause=pause,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        translation=translation,
+        nfo_filter=nfo_filter,
     )
 
 
@@ -937,7 +1226,9 @@ def scrape_url(store: TaskStore, provider: Any, task_id: int, url: str,
                actor_aliases: Optional[Dict[str, str]] = None,
                cancel=None,
                lock_nfo: bool = True,
-               pause=None) -> Dict[str, Any]:
+               pause=None,
+               crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
+               translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """按详情页 URL 刮削并整理；不支持的网址明确报错且不修改原任务状态。"""
     pool = _as_pool(provider, store=store, on_event=on_event)
     primary_key = pool.key
@@ -958,6 +1249,9 @@ def scrape_url(store: TaskStore, provider: Any, task_id: int, url: str,
         conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
         actor_aliases=actor_aliases, cancel=cancel,
         lock_nfo=lock_nfo, pause=pause,
+        crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+        translation=translation,
+        nfo_filter=nfo_filter,
     )
 
 
@@ -1025,9 +1319,11 @@ def process_batch(store: TaskStore, provider: BaseProvider, videos: Sequence,
                   lock_nfo: bool = True,
                   skip_if_nfo: bool = True,
                   pause=None,
+                  crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
                   journal: Any = None,
                   batch_id: str = "",
-                  batch_kind: str = "scrape") -> Dict[str, Any]:
+                  batch_kind: str = "scrape",
+                  translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """批量队列：逐部处理，单个失败不影响其他影片；支持停止（移动中即时取消）与暂停/继续
     （每部影片之间、跨盘复制分块之间检查暂停）。
 
@@ -1037,6 +1333,8 @@ def process_batch(store: TaskStore, provider: BaseProvider, videos: Sequence,
     summary = _empty_summary(len(videos))
     created_batch = ""
     token = None
+    protect_token = _PROTECTED_SOURCE_VIDEOS.set(
+        tuple(_abs_path(str(v)) for v in videos if str(v or "").strip()))
     if journal is not None:
         try:
             if not batch_id:
@@ -1058,6 +1356,9 @@ def process_batch(store: TaskStore, provider: BaseProvider, videos: Sequence,
                     conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
                     actor_aliases=actor_aliases, cancel=stop_event,
                     lock_nfo=lock_nfo, skip_if_nfo=skip_if_nfo, pause=pause,
+                    crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+                    translation=translation,
+                    nfo_filter=nfo_filter,
                 )
             except Exception as exc:  # noqa: BLE001 - 单部影片异常不得中断批次
                 res = {"ok": False, "error": "处理异常：%s" % exc, "task": None}
@@ -1066,6 +1367,10 @@ def process_batch(store: TaskStore, provider: BaseProvider, videos: Sequence,
             summary["done"] = index
             _emit(on_event, {"type": "progress", **summary})
     finally:
+        try:
+            _PROTECTED_SOURCE_VIDEOS.reset(protect_token)
+        except Exception:  # noqa: BLE001
+            pass
         if token is not None:
             try:
                 _OP_CONTEXT.reset(token)
@@ -1087,14 +1392,26 @@ def process_task_ids(store: TaskStore, provider: BaseProvider, task_ids: Sequenc
                      actor_aliases: Optional[Dict[str, str]] = None,
                      lock_nfo: bool = True,
                      pause=None,
+                     crop_poster_from_fanart: bool = False, poster_watermark: Any = None,
                      journal: Any = None,
                      batch_id: str = "",
-                     batch_kind: str = "retry") -> Dict[str, Any]:
+                     batch_kind: str = "retry",
+                     translation: Any = None, nfo_filter: Any = None) -> Dict[str, Any]:
     """批量重试指定任务（失败任务中心勾选后调用）；支持停止与暂停/继续。"""
     task_ids = list(task_ids or [])
     summary = _empty_summary(len(task_ids))
     created_batch = ""
     token = None
+    protected_tasks: List[str] = []
+    for tid in task_ids:
+        try:
+            task_row = store.get(int(tid))
+        except Exception:  # noqa: BLE001 - 任务读取失败时仅少一条保护路径
+            task_row = None
+        path = str((task_row or {}).get("video_path") or "").strip()
+        if path:
+            protected_tasks.append(_abs_path(path))
+    protect_token = _PROTECTED_SOURCE_VIDEOS.set(tuple(protected_tasks))
     if journal is not None:
         try:
             if not batch_id:
@@ -1115,7 +1432,9 @@ def process_task_ids(store: TaskStore, provider: BaseProvider, task_ids: Sequenc
                                  keyword=keyword, on_event=on_event,
                                  conflict_policy=conflict_policy, conflict_resolver=conflict_resolver,
                                  actor_aliases=actor_aliases, cancel=stop_event,
-                                 lock_nfo=lock_nfo, pause=pause)
+                                 lock_nfo=lock_nfo, pause=pause,
+                                 crop_poster_from_fanart=crop_poster_from_fanart, poster_watermark=poster_watermark,
+                                 translation=translation, nfo_filter=nfo_filter)
             except Exception as exc:  # noqa: BLE001
                 res = {"ok": False, "error": "重试异常：%s" % exc, "task": None}
                 _log(on_event, "重试任务 %s 时发生异常：%s" % (task_id, exc))
@@ -1123,6 +1442,10 @@ def process_task_ids(store: TaskStore, provider: BaseProvider, task_ids: Sequenc
             summary["done"] = index
             _emit(on_event, {"type": "progress", **summary})
     finally:
+        try:
+            _PROTECTED_SOURCE_VIDEOS.reset(protect_token)
+        except Exception:  # noqa: BLE001
+            pass
         if token is not None:
             try:
                 _OP_CONTEXT.reset(token)

@@ -216,13 +216,44 @@ class LayoutTests(V04Base):
         self.assertEqual(actor_folder_name(make_meta(actors=["CON"])), "_CON")
         self.assertEqual(actor_folder_name(make_meta(actors=[".."])), "未知演员")
 
-    def test_movie_folder_uses_metadata_title(self):
+    def test_movie_folder_falls_back_to_title_without_number(self):
         video = Path("ABC-123 原始文件名.mp4")
         self.assertEqual(movie_folder_name(make_meta(title="影片标题"), video), "影片标题")
         self.assertEqual(movie_folder_name(make_meta(title="A/B:C*D?E"), video), "A B C D E")
         self.assertEqual(movie_folder_name(make_meta(title="", original_title="原始标题"), video), "原始标题")
         self.assertEqual(movie_folder_name(make_meta(title="", original_title=""), video), "ABC-123 原始文件名")
         self.assertLessEqual(len(movie_folder_name(make_meta(title="长" * 300), video)), 80)
+
+    def test_movie_folder_uses_number_and_first_actor(self):
+        video = Path("XYZ-999.mp4")
+        self.assertEqual(
+            movie_folder_name(make_meta(title="片名", number="XYZ-999", actors=["演员A", "演员B"])),
+            "XYZ-999 演员A",
+        )
+        self.assertEqual(
+            movie_folder_name(make_meta(title="片名", number="XYZ-999", actors=[])), "XYZ-999",
+        )
+        self.assertEqual(
+            movie_folder_name(make_meta(title="片名", number="XYZ-999", actors=["旧名"]),
+                              actor_aliases={"旧名": "新名"}),
+            "XYZ-999 新名",
+        )
+        cleaned = movie_folder_name(make_meta(title="片名", number="A/B", actors=["C:D"]))
+        self.assertNotRegex(cleaned, r'[<>:"/\\|?*]')
+
+    def test_organize_uses_number_actor_folder_with_alias(self):
+        video = self.mkvideo("XYZ-999.mp4", b"real-video-data")
+        meta = make_meta(title="片名", number="XYZ-999", actors=["旧名", "演员B"], mid="101")
+        outcome = organize_video(FakeProvider(), meta, video, self.out,
+                                 actor_aliases={"旧名": "新名"})
+        self.assertTrue(outcome.ok, outcome.detail)
+        target = self.out / "新名" / "XYZ-999 新名"
+        self.assertEqual(outcome.actor, "新名")
+        self.assertEqual(outcome.movie_title, "XYZ-999 新名")
+        self.assertEqual(outcome.target_dir, target)
+        self.assertTrue((target / "XYZ-999.mp4").is_file())
+        self.assertTrue((target / "movie.nfo").is_file())
+        self.assertFalse((self.out / "旧名").exists())
 
     def test_organize_success_structure_and_no_duplicates(self):
         video = self.mkvideo("ABC-123.mp4", b"real-video-data")

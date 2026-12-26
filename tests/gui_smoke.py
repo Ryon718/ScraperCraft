@@ -95,6 +95,7 @@ def main() -> int:
             assert name in texts, name
         assert hasattr(app, "profile_box") and list(app.profile_box.cget("values")) == ["默认"]
         assert app.btn_clear_tasks.cget("text") == "清空列表"
+        assert app.btn_clear_failures.cget("text") == "清空失败列表"
         assert app.btn_manual_nfo.cget("text") == "编辑元数据 / NFO…"
         assert app.btn_nfo_edit.cget("text") == "编辑 NFO"
         assert "配置方案" in app.var_profile_info.get() or "config.json" in app.var_profile_info.get()
@@ -582,6 +583,7 @@ def main() -> int:
                 if app4.fail_menu.type(idx) == "command":
                     labels.append(app4.fail_menu.entrycget(idx, "label"))
             assert "复制错误详情" in labels and "打开原文件目录" in labels and "按网址刮削…" in labels, labels
+            assert "清除选中失败任务…" in labels, labels
             app4.fail_tree.selection_set(str(t_nw))
             app4._update_action_state()
             app4.copy_failure_detail()
@@ -807,6 +809,133 @@ def main() -> int:
             print("v0.9.5 撤销预览:", app95.var_library_info.get())
             print("v0.9.5 备份信息:", app95.var_backup_info.get())
             print("v0.9.5 Emby:", cfg95.emby.to_dict()["url"], "| 密钥掩码:", cfg95.emby.to_dict()["api_key"])
+
+            # 13. Poster 新逻辑：封面预览点击入口 + 手工裁切编辑器 + 已整理影片 Poster 重写
+            from PIL import Image as PILImage
+            from scrapercraft import poster_crops
+            from scrapercraft.images import save_jpeg, watermark_original_path
+            from scrapercraft.poster_crop_dialog import PosterCropDialog
+            assert app95.lbl_cover2.cget("cursor") == "hand2"
+            assert app95.lbl_cover1.cget("cursor") == "hand2"
+            assert app95.lbl_cover2.bind("<Button-1>"), "智能刮削封面预览应绑定点击裁切"
+            assert app95.var_crop_from_fanart.get() is False, "自动裁切右边默认关闭"
+            src_img = PILImage.new("RGB", (1200, 600), (0, 200, 0))
+            src_img.paste(PILImage.new("RGB", (400, 600), (20, 20, 220)), (800, 0))
+            saved_boxes = []
+            dlg = PosterCropDialog(
+                app95, src_img,
+                source_url="https://c0.jdbstatic.com/covers/5n/5nDV68.jpg",
+                on_save=lambda box, aspect, wm: saved_boxes.append((box, aspect, wm)),
+            )
+            assert dlg._box[0] > 0.6, "默认裁切框与自动裁切右边一致"
+            dlg._wm_custom_var.set("专属字样")
+            dlg._wm_quick_vars["LTX"].set(True)
+            dlg._wm_res_var.set(True)
+            dlg._save()
+            assert saved_boxes and len(saved_boxes[0][0]) == 4
+            assert saved_boxes[0][1] == "2:3（海报）"
+            assert saved_boxes[0][2] == {
+                "custom_text": "专属字样", "quick_labels": ["LTX"], "resolution": True,
+            }
+            crop_file = tmp / "poster_crops.json"
+            with mock.patch("scrapercraft.poster_crops._store_path", return_value=crop_file):
+                assert poster_crops.save_manual_crop(
+                    "https://smoke.example.test/p.jpg", saved_boxes[0][0],
+                    watermark=saved_boxes[0][2],
+                )
+                rec = poster_crops.get_manual_crop("https://smoke.example.test/p.jpg")
+                assert rec and rec["watermark"]["custom_text"] == "专属字样"
+            lib_dir = tmp / "poster_lib"
+            lib_dir.mkdir()
+            target = lib_dir / "poster.jpg"
+            save_jpeg(src_img, target)
+            clean = watermark_original_path(target, tmp / "cache")
+            save_jpeg(src_img, clean)
+            with mock.patch("scrapercraft.images.default_cache_dir", return_value=tmp / "cache"):
+                assert clean.is_file()
+                app95._write_cropped_poster_to_library(
+                    str(target), src_img.crop((800, 0, 1200, 600)),
+                    watermark_override=saved_boxes[0][2],
+                )
+            with PILImage.open(target) as out_img:
+                assert out_img.size == (400, 600), out_img.size
+                assert any(
+                    out_img.convert("RGB").getpixel((x, y)) != (20, 20, 220)
+                    for x in range(200, 400, 4) for y in range(0, 220, 4)
+                ), "弹窗自定义水印应写入最终 Poster"
+            with PILImage.open(clean) as clean_img:
+                assert clean_img.size == (1200, 600), "干净底图应保留原始海报"
+            print("Poster 手工裁切 + 自定义水印:", saved_boxes[0][1],
+                  saved_boxes[0][2]["custom_text"], "-> 400x600")
+
+            # 14. Poster 关键词水印与右下角分辨率水印设置
+            assert app95.var_watermark_resolution.get() is False, "分辨率水印默认关闭"
+            assert app95.var_wm_ltx_keywords.get() == "LTX"
+            app95.var_wm_ltx_keywords.set("LEAK, LTX")
+            app95.var_wm_crack_keywords.set("破解, FIX")
+            app95.var_wm_subtitle_keywords.set("中字")
+            app95.var_watermark_resolution.set(True)
+            app95.save_provider_options()
+            saved_cfg = AppConfig.load(base95 / "config.json").library
+            assert saved_cfg.poster_watermark_ltx_keywords == ["LEAK", "LTX"]
+            assert saved_cfg.poster_watermark_crack_keywords == ["破解", "FIX"]
+            assert saved_cfg.poster_watermark_subtitle_keywords == ["中字"]
+            assert saved_cfg.poster_watermark_resolution is True
+            wm_target = lib_dir / "poster_wm.jpg"
+            save_jpeg(src_img, wm_target)
+            save_jpeg(src_img, watermark_original_path(wm_target, tmp / "cache"))
+            probe_stub = mock.Mock(ok=True, width=1920, height=1080, reason="")
+            with mock.patch("scrapercraft.images.default_cache_dir", return_value=tmp / "cache"), \
+                 mock.patch("scrapercraft.media_info.probe_video", return_value=probe_stub):
+                app95._write_cropped_poster_to_library(
+                    str(wm_target), src_img.crop((800, 0, 1200, 600)),
+                    str(lib_dir / "SNOS-469-LEAK-FIX-中字.mp4"),
+                )
+            with PILImage.open(wm_target) as wm_img:
+                rgb = wm_img.convert("RGB")
+                assert rgb.size == (400, 600)
+                assert any(
+                    rgb.getpixel((x, y)) != (0, 200, 0)
+                    for x in range(280, 400, 4) for y in range(540, 600, 4)
+                ), "手工裁切回写应带右下角 1080P 角标"
+            print("Poster 水印设置:", saved_cfg.poster_watermark_ltx_keywords,
+                  "| 分辨率角标: 1080P")
+
+            # 15. NFO 内容过滤（不写入导演 / 男演员）
+            assert app95.var_nfo_filter_directors.get() is False, "导演过滤默认关闭"
+            assert app95.var_nfo_filter_male_actors.get() is False, "男演员过滤默认关闭"
+            app95.var_nfo_filter_directors.set(True)
+            app95.var_nfo_filter_male_actors.set(True)
+            app95.var_nfo_filter_male_names.set("Cash, Mick Blue")
+            cur_filter = app95.current_nfo_filter()
+            assert cur_filter["filter_directors"] is True
+            assert cur_filter["filter_male_actors"] is True
+            assert cur_filter["male_names"] == ["Cash", "Mick Blue"]
+            app95.save_provider_options()
+            saved_cfg2 = AppConfig.load(base95 / "config.json").library
+            assert saved_cfg2.nfo_filter_directors is True
+            assert saved_cfg2.nfo_filter_male_actors is True
+            assert saved_cfg2.nfo_filter_male_names == ["Cash", "Mick Blue"]
+            print("NFO 过滤设置:", saved_cfg2.nfo_filter_directors,
+                  saved_cfg2.nfo_filter_male_actors, saved_cfg2.nfo_filter_male_names)
+
+            # 16. 整理重命名与源目录清理设置
+            assert app95.var_rename_by_number.get() is True, "整理按番号重命名默认开启"
+            assert app95.var_source_cleanup.get() is False, "源目录自动清理默认关闭"
+            assert app95.var_source_cleanup_include_videos.get() is False, "同时清理视频默认关闭"
+            app95.var_rename_by_number.set(False)
+            app95.var_source_cleanup.set(True)
+            app95.var_source_cleanup_keywords.set("www.98t.com, 广告")
+            app95.var_source_cleanup_include_videos.set(True)
+            app95.save_provider_options()
+            saved_cfg3 = AppConfig.load(base95 / "config.json").library
+            assert saved_cfg3.organizer_rename_by_number is False
+            assert saved_cfg3.source_cleanup_enabled is True
+            assert saved_cfg3.source_cleanup_keywords == ["www.98t.com", "广告"]
+            assert saved_cfg3.source_cleanup_include_videos is True
+            print("整理命名与清理设置:", saved_cfg3.organizer_rename_by_number,
+                  saved_cfg3.source_cleanup_enabled, saved_cfg3.source_cleanup_keywords,
+                  saved_cfg3.source_cleanup_include_videos)
         finally:
             app95._on_close()
             store95.close()

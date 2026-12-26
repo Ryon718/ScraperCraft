@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from typing import Callable, List
@@ -39,8 +40,9 @@ def ensure_dependencies(log: Callable[[str], None] = print) -> bool:
     log("检测到缺失依赖：" + ", ".join(missing))
     log("正在尝试自动安装（需要联网，请稍候）...")
     cmd = [sys.executable, "-m", "pip", "install", *missing]
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
     try:
-        subprocess.check_call(cmd)
+        subprocess.check_call(cmd, **({"creationflags": flags} if flags else {}))
     except Exception as exc:  # noqa: BLE001
         log("自动安装失败：%s" % exc)
         log("请手动执行：%s -m pip install %s" % (sys.executable, " ".join(missing)))
